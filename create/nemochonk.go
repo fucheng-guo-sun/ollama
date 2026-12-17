@@ -62,20 +62,19 @@ func mistralNativeShards(dir string) ([]string, error) {
 }
 
 // nemoChonkSkipped reports tensors the text model does not use: the vision
-// tower and adapter, the MTP draft head, and the FP8 block scales of the BF16
-// trunk weights. The scales only record the grid the reference rounds those
-// weights to; the weights keep their published BF16 values.
+// tower and adapter and the MTP draft head. FP8 block scales are consumed
+// with their weights.
 func nemoChonkSkipped(name string) bool {
 	for _, prefix := range []string{"vision_encoder.", "vision_language_adapter.", "patch_merger.", "pre_mm_projector_norm.", "mtp_"} {
 		if strings.HasPrefix(name, prefix) {
 			return true
 		}
 	}
-	return strings.HasSuffix(name, ".qscale_weight")
+	return false
 }
 
-// planNemoChonk keeps every text tensor under its Mistral name, except the
-// routed experts: each layer's per-expert MXFP4 weights (U8 E2M1 nibble pairs
+// planNemoChonk keeps every text tensor under its Mistral name. Weights with
+// FP8 block scales move onto that grid as MXFP8, and the routed experts: each layer's per-expert MXFP4 weights (U8 E2M1 nibble pairs
 // and U8 E8M0 block-32 scales) are stacked into one MXFP4 bank per
 // projection, the nibbles relabeled as U32 words.
 func planNemoChonk(inv Inventory) ([]BlobSpec, error) {
@@ -100,6 +99,26 @@ func planNemoChonk(inv Inventory) ([]BlobSpec, error) {
 				banks[key] = make(map[int]SourceTensor)
 			}
 			banks[key][idx] = t
+			continue
+		}
+		if strings.HasSuffix(name, ".qscale_weight") {
+			continue
+		}
+		// Trunk weights published in BF16 with an FP8 block scale run on that
+		// FP8 grid in the reference: import them as MXFP8 on the same grid.
+		if scale, ok := inv.Tensors[strings.TrimSuffix(name, ".weight")+".qscale_weight"]; ok && strings.HasSuffix(name, ".weight") {
+			if t.Dtype != "BF16" || len(t.Shape) != 2 || t.Shape[1]%32 != 0 || scale.Dtype != "F32" ||
+				!slices.Equal(scale.Shape, []int32{t.Shape[0], t.Shape[1] / 32}) {
+				return nil, fmt.Errorf("NemoChonk weight %s (%s %v) has an unsupported FP8 block scale %s %v", name, t.Dtype, t.Shape, scale.Dtype, scale.Shape)
+			}
+			specs = append(specs, BlobSpec{
+				Name:     name,
+				Metadata: map[string]string{"quant_type": "mxfp8", "group_size": "32"},
+				Tensors: []TensorSpec{
+					{Name: name, Sources: []SourceTensor{t, scale}, Transform: TransformGridE4M3, OutDtype: "U32", OutShape: []int32{t.Shape[0], t.Shape[1] / 4}},
+					{Name: name + ".scale", Sources: []SourceTensor{scale}, Transform: TransformE8M0FromF32, OutDtype: "U8", OutShape: scale.Shape},
+				},
+			})
 			continue
 		}
 		switch t.Dtype {

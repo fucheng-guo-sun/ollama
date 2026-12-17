@@ -106,6 +106,13 @@ func TestNemoChonkImportPlan(t *testing.T) {
 		t.Fatalf("blobs = %v, want %v", names, want)
 	}
 
+	dense := byName["layers.1.ffn.ffn.w1.weight"]
+	if dense.Metadata["quant_type"] != "mxfp8" || len(dense.Tensors) != 2 ||
+		dense.Tensors[0].Transform != TransformGridE4M3 || !slices.Equal(dense.Tensors[0].OutShape, []int32{4, 16}) ||
+		dense.Tensors[1].Name != "layers.1.ffn.ffn.w1.weight.scale" || dense.Tensors[1].Transform != TransformE8M0FromF32 {
+		t.Fatalf("FP8-scaled trunk weight plan = %+v", dense)
+	}
+
 	w1 := byName["layers.3.experts.w1.weight"]
 	if w1.Metadata["quant_type"] != "mxfp4" || w1.Metadata["group_size"] != "32" {
 		t.Fatalf("expert metadata = %v", w1.Metadata)
