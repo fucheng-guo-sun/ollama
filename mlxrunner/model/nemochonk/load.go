@@ -93,6 +93,13 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 		m.Output = m.Output.AsType(mlx.DTypeFloat32)
 	}
 
+	if l.tensors["mtp_linear.weight"] != nil {
+		if err := cfg.mtpSupported(); err != nil {
+			return err
+		}
+		m.MTP = l.mtpHead()
+	}
+
 	m.Blocks = make([]*Block, len(cfg.Blocks))
 	for i, spec := range cfg.Blocks {
 		m.Blocks[i] = l.block(spec)
@@ -101,6 +108,53 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 		}
 	}
 	return l.err
+}
+
+func (l *loader) mtpHead() *mtpHead {
+	const p = "mtp_layers.0"
+	return &mtpHead{
+		NormE:     l.rmsNorm("mtp_norm_e.weight"),
+		NormH:     l.rmsNorm("mtp_norm_h.weight"),
+		Input:     l.linear("mtp_linear"),
+		Norm:      l.rmsNorm("mtp_norm.weight"),
+		AttnNorm:  l.rmsNorm(p + ".attention_norm.weight"),
+		Attention: l.attention(p),
+		FFNNorm:   l.rmsNorm(p + ".ffn_norm.weight"),
+		MoE:       l.moe(p),
+	}
+}
+
+func (l *loader) attention(prefix string) *sparseMQA {
+	a := &sparseMQA{
+		WQ: l.linear(prefix + ".attention.wq"),
+		WK: l.linear(prefix + ".attention.wk"),
+		WV: l.linear(prefix + ".attention.wv"),
+		WO: l.linear(prefix + ".attention.wo"),
+	}
+	if l.cfg.dsaTopK() > 0 {
+		idx := prefix + ".attention.indexer"
+		a.IndexQNorm = l.layerNorm(idx+".q_input_norm", l.cfg.DSA.NormEps)
+		a.IndexWQ = l.linear(idx + ".wq_b")
+		a.IndexWK = l.linear(idx + ".wk")
+		a.IndexKNorm = l.layerNorm(idx+".k_norm", l.cfg.DSA.NormEps)
+		a.IndexWeights = l.linear(idx + ".weights_proj")
+	}
+	return a
+}
+
+func (l *loader) moe(prefix string) *shortcutMoE {
+	return &shortcutMoE{
+		ShortcutNorm: l.rmsNorm(prefix + ".shortcut_moe_pre_norm.weight"),
+		Router:       l.f32(prefix + ".gate.weight"),
+		RouterBias:   l.f32(prefix + ".router_biases"),
+		LatentDown:   l.linear(prefix + ".routed_expert_down_proj"),
+		LatentNorm:   l.rmsNorm(prefix + ".routed_expert_norm.weight"),
+		LatentUp:     l.linear(prefix + ".routed_expert_up_proj"),
+		W1:           l.experts(prefix + ".experts.w1"),
+		W2:           l.experts(prefix + ".experts.w2"),
+		SharedW1:     l.linear(prefix + ".shared_experts.w1"),
+		SharedW2:     l.linear(prefix + ".shared_experts.w2"),
+	}
 }
 
 func (l *loader) block(spec BlockSpec) *Block {
@@ -135,21 +189,7 @@ func (l *loader) block(spec BlockSpec) *Block {
 			blk.GDP.ONorm = mlx.Reshape(norm, g.NumVHeads, g.VHeadDim)
 		}
 	} else {
-		a := &sparseMQA{
-			WQ: l.linear(mixer + ".attention.wq"),
-			WK: l.linear(mixer + ".attention.wk"),
-			WV: l.linear(mixer + ".attention.wv"),
-			WO: l.linear(mixer + ".attention.wo"),
-		}
-		if cfg.dsaTopK() > 0 {
-			idx := mixer + ".attention.indexer"
-			a.IndexQNorm = l.layerNorm(idx+".q_input_norm", cfg.DSA.NormEps)
-			a.IndexWQ = l.linear(idx + ".wq_b")
-			a.IndexWK = l.linear(idx + ".wk")
-			a.IndexKNorm = l.layerNorm(idx+".k_norm", cfg.DSA.NormEps)
-			a.IndexWeights = l.linear(idx + ".weights_proj")
-		}
-		blk.Attention = a
+		blk.Attention = l.attention(mixer)
 	}
 
 	if spec.FFN == 0 {
@@ -167,18 +207,7 @@ func (l *loader) block(spec BlockSpec) *Block {
 		blk.Dense = &denseFFN{W1: l.linear(ffn + ".ffn.ffn.w1"), W2: l.linear(ffn + ".ffn.ffn.w2")}
 		return blk
 	}
-	moe := &shortcutMoE{
-		ShortcutNorm: l.rmsNorm(ffn + ".shortcut_moe_pre_norm.weight"),
-		Router:       l.f32(ffn + ".gate.weight"),
-		RouterBias:   l.f32(ffn + ".router_biases"),
-		LatentDown:   l.linear(ffn + ".routed_expert_down_proj"),
-		LatentNorm:   l.rmsNorm(ffn + ".routed_expert_norm.weight"),
-		LatentUp:     l.linear(ffn + ".routed_expert_up_proj"),
-		W1:           l.experts(ffn + ".experts.w1"),
-		W2:           l.experts(ffn + ".experts.w2"),
-		SharedW1:     l.linear(ffn + ".shared_experts.w1"),
-		SharedW2:     l.linear(ffn + ".shared_experts.w2"),
-	}
+	moe := l.moe(ffn)
 	if read := l.tensor(ffn + ".shortcut_moe_reader.read_logit"); read != nil {
 		moe.ShortcutRead = newWideRead(read)
 	}

@@ -46,6 +46,8 @@ func writeNemoChonkSource(t *testing.T, experts int) string {
 		st.NewTensorDataFromBytes("layers.1.ffn.ffn.w1.qscale_weight", "F32", []int32{4, 2}, encodeFloat32s(1, 1, 1, 1, 1, 1, 1, 1)),
 		bf16("vision_encoder.ln_pre.weight", 8),
 		bf16("mtp_norm.weight", 64),
+		u8("mtp_layers.0.experts.0.w1.weight", 8, 16, 1),
+		u8("mtp_layers.0.experts.0.w1.weight_scale", 8, 1, 127),
 	}
 	for e := range experts {
 		prefix := "layers.3.experts." + string(rune('0'+e))
@@ -101,7 +103,7 @@ func TestNemoChonkImportPlan(t *testing.T) {
 		names = append(names, name)
 	}
 	slices.Sort(names)
-	want := []string{"layers.1.ffn.ffn.w1.weight", "layers.3.experts.w1.weight", "layers.3.experts.w2.weight"}
+	want := []string{"layers.1.ffn.ffn.w1.weight", "layers.3.experts.w1.weight", "layers.3.experts.w2.weight", "mtp_layers.0.experts.w1.weight", "mtp_norm.weight"}
 	if !slices.Equal(names, want) {
 		t.Fatalf("blobs = %v, want %v", names, want)
 	}

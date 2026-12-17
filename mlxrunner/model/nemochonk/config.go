@@ -77,6 +77,21 @@ type Config struct {
 		} `json:"wide_residual"`
 	} `json:"residual"`
 
+	// MTP is the multi-token prediction head: one sparse-MQA + shortcut MoE
+	// layer over the target's hidden state, applied once per draft token.
+	MTP *struct {
+		NumLayers    int32  `json:"n_layers"`
+		Depth        int32  `json:"depth"`
+		NormStrategy string `json:"norm_strategy"`
+		IsMoE        bool   `json:"is_moe"`
+		ShortcutMoE  bool   `json:"shortcut_moe"`
+		DSA          *struct {
+			TopK     int   `json:"topk"`
+			NumHeads int32 `json:"n_heads"`
+			HeadDim  int32 `json:"head_dim"`
+		} `json:"dsa"`
+	} `json:"mtp"`
+
 	// Blocks is the hybrid pattern resolved into decoder blocks.
 	Blocks []BlockSpec `json:"-"`
 }
@@ -154,6 +169,22 @@ func (c *Config) validate() error {
 		}
 	}
 	c.Blocks = blocks
+	return nil
+}
+
+// mtpSupported reports whether the MTP head matches what draftHead runs: one
+// layer, megatron input norms, shortcut MoE, and the trunk's indexer shape.
+func (c *Config) mtpSupported() error {
+	m := c.MTP
+	if m == nil || m.NumLayers == 0 {
+		return fmt.Errorf("no MTP head")
+	}
+	if m.NumLayers != 1 || m.NormStrategy != "megatron" || !m.IsMoE || !m.ShortcutMoE {
+		return fmt.Errorf("unsupported MTP head: n_layers=%d norm_strategy=%q is_moe=%v shortcut_moe=%v", m.NumLayers, m.NormStrategy, m.IsMoE, m.ShortcutMoE)
+	}
+	if m.DSA == nil || c.DSA == nil || m.DSA.TopK != c.DSA.TopK || m.DSA.NumHeads != c.DSA.NumHeads || m.DSA.HeadDim != c.DSA.HeadDim {
+		return fmt.Errorf("MTP indexer differs from the trunk's")
+	}
 	return nil
 }
 

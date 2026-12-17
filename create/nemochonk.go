@@ -62,10 +62,9 @@ func mistralNativeShards(dir string) ([]string, error) {
 }
 
 // nemoChonkSkipped reports tensors the text model does not use: the vision
-// tower and adapter and the MTP draft head. FP8 block scales are consumed
-// with their weights.
+// tower and adapter. FP8 block scales are consumed with their weights.
 func nemoChonkSkipped(name string) bool {
-	for _, prefix := range []string{"vision_encoder.", "vision_language_adapter.", "patch_merger.", "pre_mm_projector_norm.", "mtp_"} {
+	for _, prefix := range []string{"vision_encoder.", "vision_language_adapter.", "patch_merger.", "pre_mm_projector_norm."} {
 		if strings.HasPrefix(name, prefix) {
 			return true
 		}
@@ -158,10 +157,14 @@ func planNemoChonk(inv Inventory) ([]BlobSpec, error) {
 	return specs, nil
 }
 
-// nemoChonkExpertName parses layers.<n>.experts.<e>.<proj>.weight into the
-// bank layers.<n>.experts, expert e and projection proj.
+// nemoChonkExpertName parses [mtp_]layers.<n>.experts.<e>.<proj>.weight into
+// the bank [mtp_]layers.<n>.experts, expert e and projection proj.
 func nemoChonkExpertName(name string) (group string, idx int, proj string, ok bool) {
-	rest, found := strings.CutPrefix(name, "layers.")
+	root := "layers."
+	if strings.HasPrefix(name, "mtp_layers.") {
+		root = "mtp_layers."
+	}
+	rest, found := strings.CutPrefix(name, root)
 	if !found {
 		return "", 0, "", false
 	}
@@ -184,5 +187,5 @@ func nemoChonkExpertName(name string) (group string, idx int, proj string, ok bo
 	if err != nil || idx < 0 {
 		return "", 0, "", false
 	}
-	return "layers." + layer + ".experts", idx, proj, true
+	return root + layer + ".experts", idx, proj, true
 }

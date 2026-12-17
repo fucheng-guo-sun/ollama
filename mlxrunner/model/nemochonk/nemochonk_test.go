@@ -60,8 +60,9 @@ func TestReferenceLogits(t *testing.T) {
 			t.Fatal(err)
 		}
 		var ref struct {
-			IDs    []int32     `json:"ids"`
-			Logits [][]float32 `json:"logits"`
+			IDs       []int32     `json:"ids"`
+			Logits    [][]float32 `json:"logits"`
+			MTPLogits [][]float32 `json:"mtp_logits"`
 		}
 		raw, err := os.ReadFile(filepath.Join(dir, "ref.json"))
 		if err != nil {
@@ -102,13 +103,13 @@ func TestReferenceLogits(t *testing.T) {
 			hidden, _ := m.Forward(b, layers)
 			return m.Unembed(hidden).AsType(mlx.DTypeFloat32)
 		}
-		check := func(name string, got *mlx.Array, from int) {
+		checkRows := func(name string, got *mlx.Array, rows [][]float32, from int) {
 			mlx.Eval(got)
 			values := got.Floats()
-			vocab := len(ref.Logits[0])
+			vocab := len(rows[0])
 			worst := 0.0
 			for i := range got.Dim(1) {
-				want := ref.Logits[from+i]
+				want := rows[from+i]
 				row := values[i*vocab : (i+1)*vocab]
 				argmax, refArgmax := 0, 0
 				for j := range vocab {
@@ -120,8 +121,10 @@ func TestReferenceLogits(t *testing.T) {
 						refArgmax = j
 					}
 				}
-				if argmax != refArgmax {
-					t.Errorf("%s: position %d argmax %d, reference %d", name, from+i, argmax, refArgmax)
+				// A different argmax is only wrong when the reference itself
+				// separates the two tokens by more than the bf16 tolerance.
+				if margin := want[refArgmax] - want[argmax]; margin > 0.1 {
+					t.Errorf("%s: position %d argmax %d, reference %d by %.3f", name, from+i, argmax, refArgmax, margin)
 				}
 			}
 			t.Logf("%s: max |logit diff| %.4f", name, worst)
@@ -130,7 +133,34 @@ func TestReferenceLogits(t *testing.T) {
 			}
 		}
 
+		check := func(name string, got *mlx.Array, from int) { checkRows(name, got, ref.Logits, from) }
 		check("full", forward(ref.IDs, 0, nil), 0)
+
+		// The MTP head's first draft step over the shifted sequence: token i+1
+		// with the target's hidden at i, from the reference's hidden states.
+		if m.MTP == nil {
+			t.Fatal("MTP head not loaded")
+		}
+		var refHidden *mlx.Array
+		for _, arr := range mlx.Load(filepath.Join(dir, "hidden.safetensors")) {
+			refHidden = arr
+		}
+		n := int32(len(ref.IDs) - 1)
+		draftCaches := m.SelfDraft().NewCaches()
+		layers, err := cache.Batch([][]cache.Cache{draftCaches})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hidden, _ := m.SelfDraft().Forward(&batch.Batch{
+			InputIDs:     mlx.NewArrayInt32(ref.IDs[1:], []int32{1, n}),
+			Hidden:       mlx.SliceStartStop(refHidden, []int32{0, 0, 0}, []int32{1, n, cfg.Dim}),
+			SeqOffsets:   []int32{0},
+			SeqQueryLens: []int32{n},
+		}, nil, layers)
+		checkRows("mtp", m.Unembed(hidden).AsType(mlx.DTypeFloat32), ref.MTPLogits, 0)
+		for _, c := range draftCaches {
+			c.Free()
+		}
 
 		caches := m.NewCaches()
 		defer func() {

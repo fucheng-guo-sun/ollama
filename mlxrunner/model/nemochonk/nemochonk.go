@@ -37,6 +37,7 @@ type Model struct {
 	Readout *wideRead
 	Norm    *nn.RMSNorm
 	Output  *mlx.Array // [vocab, dim]; FP32 when the checkpoint unembeds in FP32
+	MTP     *mtpHead   // nil when the import carries no MTP head
 }
 
 // Block is one decoder block: a mixer and an optional feed-forward, each
@@ -105,7 +106,9 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (hidden, auxHidden
 		}
 		streams = block.Forward(b, streams, c, m.cfg)
 	}
-	return m.Norm.Forward(m.Readout.Forward(streams), m.cfg.NormEps), nil
+	// The final hidden also conditions the MTP head.
+	hidden = m.Norm.Forward(m.Readout.Forward(streams), m.cfg.NormEps)
+	return hidden, hidden
 }
 
 func (m *Model) Unembed(x *mlx.Array) *mlx.Array {
