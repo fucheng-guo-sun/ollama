@@ -1,0 +1,166 @@
+package create
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	st "github.com/ollama/ollama/fs/safetensors"
+)
+
+// writeNemoChonkSource writes a Mistral-native source directory: params.json
+// and one consolidated shard holding a dense tensor, an FP8 block scale, a
+// vision tensor, an MTP tensor and two packed MXFP4 experts.
+func writeNemoChonkSource(t *testing.T, experts int) string {
+	t.Helper()
+	dir := t.TempDir()
+	params := map[string]any{"dim": 64, "hybrid_layer_pattern": "M-ME", "gdp": map[string]any{"n_qk_heads": 2}}
+	data, err := json.Marshal(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "params.json"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tekken.json"), []byte(`{}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bf16 := func(name string, shape ...int32) *st.TensorData {
+		n := int32(1)
+		for _, d := range shape {
+			n *= d
+		}
+		return st.NewTensorDataFromBytes(name, "BF16", shape, make([]byte, 2*n))
+	}
+	u8 := func(name string, rows, cols int32, fill byte) *st.TensorData {
+		raw := make([]byte, rows*cols)
+		for i := range raw {
+			raw[i] = fill + byte(i)
+		}
+		return st.NewTensorDataFromBytes(name, "U8", []int32{rows, cols}, raw)
+	}
+	tensors := []*st.TensorData{
+		bf16("layers.1.ffn.ffn.w1.weight", 4, 64),
+		st.NewTensorDataFromBytes("layers.1.ffn.ffn.w1.qscale_weight", "F32", []int32{4, 2}, encodeFloat32s(1, 1, 1, 1, 1, 1, 1, 1)),
+		bf16("vision_encoder.ln_pre.weight", 8),
+		bf16("mtp_norm.weight", 64),
+	}
+	for e := range experts {
+		prefix := "layers.3.experts." + string(rune('0'+e))
+		tensors = append(tensors,
+			u8(prefix+".w1.weight", 8, 16, byte(e)),
+			u8(prefix+".w1.weight_scale", 8, 1, 127),
+			u8(prefix+".w2.weight", 32, 16, byte(e)),
+			u8(prefix+".w2.weight_scale", 32, 1, 126),
+		)
+	}
+	createTestSafetensors(t, filepath.Join(dir, "consolidated.safetensors"), tensors)
+	return dir
+}
+
+func TestNemoChonkImportPlan(t *testing.T) {
+	dir := writeNemoChonkSource(t, 2)
+	inv, err := ReadInventory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := inv.Config.Architecture(); got != nemoChonkArchitecture {
+		t.Fatalf("architecture = %q, want %q", got, nemoChonkArchitecture)
+	}
+	var config map[string]any
+	if err := json.Unmarshal(inv.RawConfig, &config); err != nil {
+		t.Fatal(err)
+	}
+	if config["dim"] != float64(64) || config["bos_token_id"] != float64(1) || config["eos_token_id"] != float64(2) {
+		t.Fatalf("config keeps params.json with tekken control tokens, got %v", config)
+	}
+
+	class, err := Classify(inv, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if class.Kind != SourcePrequantized || class.Quantize != "mxfp4" {
+		t.Fatalf("classification = %v %q, want prequantized mxfp4", class.Kind, class.Quantize)
+	}
+	if _, err := Classify(inv, "int4"); err == nil {
+		t.Fatal("requantizing the published MXFP4 experts succeeded")
+	}
+
+	specs, err := Plan(inv, class, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := make(map[string]BlobSpec)
+	for _, spec := range specs {
+		byName[spec.Name] = spec
+	}
+	var names []string
+	for name := range byName {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	want := []string{"layers.1.ffn.ffn.w1.weight", "layers.3.experts.w1.weight", "layers.3.experts.w2.weight"}
+	if !slices.Equal(names, want) {
+		t.Fatalf("blobs = %v, want %v", names, want)
+	}
+
+	w1 := byName["layers.3.experts.w1.weight"]
+	if w1.Metadata["quant_type"] != "mxfp4" || w1.Metadata["group_size"] != "32" {
+		t.Fatalf("expert metadata = %v", w1.Metadata)
+	}
+	if len(w1.Tensors) != 2 {
+		t.Fatalf("expert bank has %d tensors, want weight and scale", len(w1.Tensors))
+	}
+	weight, scale := w1.Tensors[0], w1.Tensors[1]
+	if weight.Transform != TransformStackExperts || weight.OutDtype != "U32" || !slices.Equal(weight.OutShape, []int32{2, 8, 4}) {
+		t.Fatalf("stacked weight = %s %s %v", weight.Transform, weight.OutDtype, weight.OutShape)
+	}
+	if scale.Name != "layers.3.experts.w1.weight.scale" || scale.OutDtype != "U8" || !slices.Equal(scale.OutShape, []int32{2, 8, 1}) {
+		t.Fatalf("stacked scale = %s %s %v", scale.Name, scale.OutDtype, scale.OutShape)
+	}
+	if weight.Sources[0].Name != "layers.3.experts.0.w1.weight" || weight.Sources[1].Name != "layers.3.experts.1.w1.weight" {
+		t.Fatalf("experts stacked out of order: %s, %s", weight.Sources[0].Name, weight.Sources[1].Name)
+	}
+}
+
+func TestNemoChonkImportRejectsGaps(t *testing.T) {
+	dir := writeNemoChonkSource(t, 2)
+	inv, err := ReadInventory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(inv.Tensors, "layers.3.experts.0.w2.weight_scale")
+	if _, err := planNemoChonk(inv); err == nil {
+		t.Fatal("expert without a scale planned")
+	}
+
+	inv, err = ReadInventory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(inv.Tensors, "layers.3.experts.0.w1.weight")
+	delete(inv.Tensors, "layers.3.experts.0.w1.weight_scale")
+	if _, err := planNemoChonk(inv); err == nil {
+		t.Fatal("bank missing expert 0 planned")
+	}
+}
+
+func TestNemoChonkConfigFiles(t *testing.T) {
+	dir := writeNemoChonkSource(t, 1)
+	names, err := SafetensorsConfigFiles(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(names, "tekken.json") {
+		t.Fatalf("config files %v lack tekken.json", names)
+	}
+	files, err := SafetensorsWeightFiles(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(files, []string{"consolidated.safetensors"}) {
+		t.Fatalf("weight files = %v", files)
+	}
+}

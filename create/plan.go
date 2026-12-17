@@ -111,9 +111,12 @@ func Plan(inv Inventory, class Classification, policy quantizePolicy) ([]BlobSpe
 	case SourceFloat:
 		specs, err = planFloat(inv, class.Quantize, policy)
 	case SourcePrequantized:
-		if inv.Config.Architecture() == "DeepseekV41ForCausalLM" {
+		switch inv.Config.Architecture() {
+		case "DeepseekV41ForCausalLM":
 			specs, err = planDeepSeekV41(inv)
-		} else {
+		case nemoChonkArchitecture:
+			specs, err = planNemoChonk(inv)
+		default:
 			specs, err = planPrequantized(inv)
 		}
 	case SourceBlockFP8:
