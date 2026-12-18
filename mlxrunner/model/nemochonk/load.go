@@ -2,6 +2,7 @@ package nemochonk
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/model"
@@ -88,8 +89,9 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 	if cfg.TiedEmbeddings {
 		outputName = "tok_embeddings.weight"
 	}
-	m.Output = l.tensor(outputName)
-	if m.Output != nil && cfg.LogitsInFP32 {
+	if tensors[outputName+"_scale"] != nil {
+		m.OutputQ = l.linear(strings.TrimSuffix(outputName, ".weight"))
+	} else if m.Output = l.tensor(outputName); m.Output != nil && cfg.LogitsInFP32 {
 		m.Output = m.Output.AsType(mlx.DTypeFloat32)
 	}
 

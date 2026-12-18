@@ -37,7 +37,9 @@ type Model struct {
 	Readout *wideRead
 	Norm    *nn.RMSNorm
 	Output  *mlx.Array // [vocab, dim]; FP32 when the checkpoint unembeds in FP32
-	MTP     *mtpHead   // nil when the import carries no MTP head
+	// OutputQ replaces Output when the import quantized the output head.
+	OutputQ nn.LinearLayer
+	MTP     *mtpHead // nil when the import carries no MTP head
 }
 
 // Block is one decoder block: a mixer and an optional feed-forward, each
@@ -112,6 +114,12 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (hidden, auxHidden
 }
 
 func (m *Model) Unembed(x *mlx.Array) *mlx.Array {
+	if m.OutputQ != nil {
+		if m.cfg.LogitsInFP32 {
+			x = x.AsType(mlx.DTypeFloat32)
+		}
+		return m.OutputQ.Forward(x)
+	}
 	if m.Output.DType() == mlx.DTypeFloat32 {
 		x = x.AsType(mlx.DTypeFloat32)
 	}
