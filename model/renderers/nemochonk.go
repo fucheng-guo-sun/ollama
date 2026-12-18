@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/toolargs"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -47,25 +48,22 @@ func (*NemoChonkRenderer) Render(messages []api.Message, tools []api.Tool, think
 	if err != nil {
 		return "", err
 	}
-	var b strings.Builder
-	b.WriteString("<s>")
-	first := 0
-	for ; first < len(messages) && messages[first].Role == "system"; first++ {
-		b.WriteString("[SYSTEM_PROMPT]" + messages[first].Content + "[/SYSTEM_PROMPT]")
-	}
+	// The tool list and the settings go before the first user turn.
+	header := `[MODEL_SETTINGS]{"reasoning_effort": "` + effort + `"}[/MODEL_SETTINGS]`
 	if len(tools) > 0 {
-		encoded, err := PythonJSON(tools, 0)
+		encoded, err := nemoChonkTools(tools)
 		if err != nil {
 			return "", err
 		}
-		b.WriteString("[AVAILABLE_TOOLS]" + encoded + "[/AVAILABLE_TOOLS]")
+		header = "[AVAILABLE_TOOLS]" + encoded + "[/AVAILABLE_TOOLS]" + header
 	}
-	b.WriteString(`[MODEL_SETTINGS]{"reasoning_effort": "` + effort + `"}[/MODEL_SETTINGS]`)
 
+	var b strings.Builder
+	b.WriteString("<s>")
 	// Like mistral_common's v15 normalizer, consecutive messages of one role
 	// form one turn, and a turn's tool results follow its calls' order.
 	var callIDs []string
-	for i := first; i < len(messages); {
+	for i := 0; i < len(messages); {
 		j := i
 		for j < len(messages) && messages[j].Role == messages[i].Role {
 			if len(messages[j].Images) > 0 {
@@ -80,6 +78,8 @@ func (*NemoChonkRenderer) Render(messages []api.Message, tools []api.Tool, think
 				b.WriteString("[SYSTEM_PROMPT]" + m.Content + "[/SYSTEM_PROMPT]")
 			}
 		case "user":
+			b.WriteString(header)
+			header = ""
 			var texts []string
 			for _, m := range turn {
 				if m.Content != "" {
@@ -88,32 +88,45 @@ func (*NemoChonkRenderer) Render(messages []api.Message, tools []api.Tool, think
 			}
 			b.WriteString("[INST]" + strings.Join(texts, "\n\n") + "[/INST]")
 		case "assistant":
+			var out strings.Builder
 			var calls []api.ToolCall
+			thinking := false
 			text := false // the turn's last chunk is text, so the next text is a new paragraph
 			for _, m := range turn {
 				if m.Thinking != "" {
-					b.WriteString("[THINK]" + m.Thinking + "[/THINK]")
-					text = false
+					out.WriteString("[THINK]" + m.Thinking + "[/THINK]")
+					thinking, text = true, false
 				}
 				if m.Content != "" {
 					if text {
-						b.WriteString("\n\n")
+						out.WriteString("\n\n")
 					}
-					b.WriteString(m.Content)
+					out.WriteString(m.Content)
 					text = true
 				}
 				calls = append(calls, m.ToolCalls...)
 			}
+			prefill := j == len(messages) && len(calls) == 0
+			if prefill && !thinking {
+				// mistral_common strips the trailing spaces of a text prefill.
+				b.WriteString(strings.TrimRight(out.String(), " "))
+			} else {
+				b.WriteString(out.String())
+			}
 			for _, call := range calls {
-				args, err := PythonJSON(call.Function.Arguments, 0)
+				args, err := toolargs.RenderOrderedValues(&call.Function.Arguments)
 				if err != nil {
 					return "", err
 				}
-				b.WriteString("[TOOL_CALLS]" + call.Function.Name + "[ARGS]" + args)
+				encoded, err := PythonJSON(args, 0)
+				if err != nil {
+					return "", err
+				}
+				b.WriteString("[TOOL_CALLS]" + call.Function.Name + "[ARGS]" + encoded)
 				callIDs = append(callIDs, call.ID)
 			}
 			// A final assistant turn is a prefill the model continues.
-			if j < len(messages) || len(calls) > 0 {
+			if !prefill {
 				b.WriteString("</s>")
 			}
 		case "tool":
@@ -142,5 +155,25 @@ func (*NemoChonkRenderer) Render(messages []api.Message, tools []api.Tool, think
 		}
 		i = j
 	}
+	b.WriteString(header)
 	return b.String(), nil
+}
+
+// nemoChonkTools encodes the tool list as mistral_common does, which writes
+// an empty description rather than leaving it out.
+func nemoChonkTools(tools []api.Tool) (string, error) {
+	type function struct {
+		Name        string                     `json:"name"`
+		Description string                     `json:"description"`
+		Parameters  api.ToolFunctionParameters `json:"parameters"`
+	}
+	type tool struct {
+		Type     string   `json:"type"`
+		Function function `json:"function"`
+	}
+	out := make([]tool, len(tools))
+	for i, t := range tools {
+		out[i] = tool{t.Type, function{t.Function.Name, t.Function.Description, t.Function.Parameters}}
+	}
+	return PythonJSON(out, 0)
 }
