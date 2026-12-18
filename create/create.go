@@ -56,7 +56,7 @@ func IsSafetensorsModelDir(dir string) bool {
 		if !os.IsNotExist(err) {
 			return false
 		}
-		if _, err := os.Stat(filepath.Join(dir, "rl_agent_config.json")); err != nil {
+		if _, err := os.Stat(filepath.Join(dir, "rl_agent_config.json")); err != nil && !isMistralNativeDir(dir) {
 			return false
 		}
 	}

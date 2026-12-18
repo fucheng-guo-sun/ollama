@@ -72,11 +72,14 @@ func nemoChonkSkipped(name string) bool {
 	return false
 }
 
-// planNemoChonk keeps every text tensor under its Mistral name. Weights with
-// FP8 block scales move onto that grid as MXFP8, and the routed experts: each layer's per-expert MXFP4 weights (U8 E2M1 nibble pairs
-// and U8 E8M0 block-32 scales) are stacked into one MXFP4 bank per
-// projection, the nibbles relabeled as U32 words.
-func planNemoChonk(inv Inventory) ([]BlobSpec, error) {
+// planNemoChonk keeps text tensors under their Mistral names. Weights with an
+// FP8 block scale move onto that grid as MXFP8, and each layer's MXFP4 experts
+// are stacked into one bank per projection. With trunk "mxfp8", the remaining
+// BF16 trunk matrices are quantized to MXFP8.
+func planNemoChonk(inv Inventory, trunk string) ([]BlobSpec, error) {
+	if trunk != "" && trunk != "mxfp4" && trunk != "mxfp8" {
+		return nil, fmt.Errorf("NemoChonk supports --quantize mxfp8 only, got %q", trunk)
+	}
 	// Banks are keyed by "<group>.<proj>", e.g. layers.3.experts.w1.
 	banks := make(map[string]map[int]SourceTensor)
 	var specs []BlobSpec
@@ -100,7 +103,22 @@ func planNemoChonk(inv Inventory) ([]BlobSpec, error) {
 			banks[key][idx] = t
 			continue
 		}
-		if strings.HasSuffix(name, ".qscale_weight") {
+		if strings.HasSuffix(name, ".qscale_weight") || strings.HasSuffix(name, ".weight_scale_2") || strings.HasSuffix(name, ".input_scale") {
+			continue
+		}
+		// ModelOpt NVFP4 weights carry a global scale.
+		if base, ok := strings.CutSuffix(name, ".weight"); ok && inv.Has(base+".weight_scale_2") {
+			if !nemoChonkQuantizable(name) {
+				return nil, fmt.Errorf("NemoChonk tensor %s is quantized, but the runner reads it unquantized", name)
+			}
+			spec, _, ok := matchPrequant(name, inv)
+			if !ok || spec.Metadata["quant_type"] != "nvfp4" {
+				return nil, fmt.Errorf("NemoChonk weight %s (%s %v) has a global scale but is not ModelOpt NVFP4", name, t.Dtype, t.Shape)
+			}
+			if spec.Metadata["group_size"] == "" {
+				spec.Metadata["group_size"] = "16"
+			}
+			specs = append(specs, spec)
 			continue
 		}
 		// Trunk weights published in BF16 with an FP8 block scale run on that
@@ -122,7 +140,11 @@ func planNemoChonk(inv Inventory) ([]BlobSpec, error) {
 		}
 		switch t.Dtype {
 		case "BF16", "F16", "F32":
-			specs = append(specs, BlobSpec{Name: name, Tensors: []TensorSpec{{Name: name, Sources: []SourceTensor{t}}}})
+			q := ""
+			if trunk == "mxfp8" && nemoChonkTrunkMatrix(name, t) {
+				q = "mxfp8"
+			}
+			specs = append(specs, BlobSpec{Name: name, Tensors: []TensorSpec{{Name: name, Sources: []SourceTensor{t}, Quantize: q}}})
 		default:
 			return nil, fmt.Errorf("NemoChonk tensor %s has unexpected dtype %s", name, t.Dtype)
 		}
@@ -188,4 +210,60 @@ func nemoChonkExpertName(name string) (group string, idx int, proj string, ok bo
 		return "", 0, "", false
 	}
 	return root + layer + ".experts", idx, proj, true
+}
+
+// nemoChonkLinearProj returns the root and projection of a block weight the
+// runner loads as a linear layer.
+func nemoChonkLinearProj(name string) (root, proj string, ok bool) {
+	root = "layers."
+	if strings.HasPrefix(name, "mtp_layers.") {
+		root = "mtp_layers."
+	}
+	rest, found := strings.CutPrefix(name, root)
+	if !found {
+		return "", "", false
+	}
+	if _, proj, found = strings.Cut(rest, "."); !found {
+		return "", "", false
+	}
+	switch proj {
+	case "attention.wq.weight", "attention.wk.weight", "attention.wv.weight", "attention.wo.weight",
+		"attention.wo_gate.weight", "attention.w_decay.weight", "attention.w_beta.weight",
+		"attention.indexer.wq_b.weight", "attention.indexer.wk.weight", "attention.indexer.weights_proj.weight",
+		"routed_expert_down_proj.weight", "routed_expert_up_proj.weight",
+		"shared_experts.w1.weight", "shared_experts.w2.weight", "ffn.ffn.w1.weight", "ffn.ffn.w2.weight":
+		return root, proj, true
+	}
+	return "", "", false
+}
+
+// nemoChonkQuantizable reports whether the runner can load name quantized.
+func nemoChonkQuantizable(name string) bool {
+	if name == "output.weight" || name == "mtp_linear.weight" {
+		return true
+	}
+	_, _, ok := nemoChonkLinearProj(name)
+	return ok
+}
+
+// nemoChonkTrunkMatrix reports the BF16 matrices --quantize mxfp8 converts:
+// block projections other than the indexer and GDP decay/beta, and the output
+// head. The MTP head keeps its precision.
+func nemoChonkTrunkMatrix(name string, t SourceTensor) bool {
+	if t.Dtype != "BF16" || len(t.Shape) != 2 || t.Shape[1]%32 != 0 {
+		return false
+	}
+	if name == "output.weight" {
+		return true
+	}
+	root, proj, ok := nemoChonkLinearProj(name)
+	if !ok || root != "layers." {
+		return false
+	}
+	switch proj {
+	case "attention.w_decay.weight", "attention.w_beta.weight",
+		"attention.indexer.wq_b.weight", "attention.indexer.wk.weight", "attention.indexer.weights_proj.weight":
+		return false
+	}
+	return true
 }

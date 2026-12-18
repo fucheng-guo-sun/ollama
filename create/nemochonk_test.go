@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	st "github.com/ollama/ollama/fs/safetensors"
@@ -141,7 +142,7 @@ func TestNemoChonkImportRejectsGaps(t *testing.T) {
 		t.Fatal(err)
 	}
 	delete(inv.Tensors, "layers.3.experts.0.w2.weight_scale")
-	if _, err := planNemoChonk(inv); err == nil {
+	if _, err := planNemoChonk(inv, ""); err == nil {
 		t.Fatal("expert without a scale planned")
 	}
 
@@ -151,7 +152,7 @@ func TestNemoChonkImportRejectsGaps(t *testing.T) {
 	}
 	delete(inv.Tensors, "layers.3.experts.0.w1.weight")
 	delete(inv.Tensors, "layers.3.experts.0.w1.weight_scale")
-	if _, err := planNemoChonk(inv); err == nil {
+	if _, err := planNemoChonk(inv, ""); err == nil {
 		t.Fatal("bank missing expert 0 planned")
 	}
 }
@@ -171,5 +172,160 @@ func TestNemoChonkConfigFiles(t *testing.T) {
 	}
 	if !slices.Equal(files, []string{"consolidated.safetensors"}) {
 		t.Fatalf("weight files = %v", files)
+	}
+}
+
+func TestNemoChonkImportModelOptNVFP4Trunk(t *testing.T) {
+	dir := writeNemoChonkSource(t, 1)
+	shard := filepath.Join(dir, "consolidated-nvfp4.safetensors")
+	createTestSafetensors(t, shard, []*st.TensorData{
+		st.NewTensorDataFromBytes("layers.0.attention.wq.weight", "U8", []int32{4, 32}, make([]byte, 4*32)),
+		st.NewTensorDataFromBytes("layers.0.attention.wq.weight_scale", "F8_E4M3", []int32{4, 4}, make([]byte, 4*4)),
+		st.NewTensorDataFromBytes("layers.0.attention.wq.weight_scale_2", "F32", []int32{}, encodeFloat32s(0.5)),
+	})
+	inv, err := ReadInventory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	class, err := Classify(inv, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	specs, err := Plan(inv, class, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got *BlobSpec
+	for i := range specs {
+		if specs[i].Name == "layers.0.attention.wq.weight.scale" || specs[i].Name == "layers.0.attention.wq.weight_scale_2" {
+			t.Fatalf("NVFP4 companion %s planned as its own blob", specs[i].Name)
+		}
+		if specs[i].Name == "layers.0.attention.wq.weight" {
+			got = &specs[i]
+		}
+	}
+	if got == nil {
+		t.Fatal("NVFP4 trunk weight not planned")
+	}
+	if got.Metadata["quant_type"] != "nvfp4" || got.Metadata["group_size"] != "16" || len(got.Tensors) != 3 ||
+		got.Tensors[0].Transform != TransformRepackFP4 || !slices.Equal(got.Tensors[0].OutShape, []int32{4, 8}) ||
+		got.Tensors[1].Name != "layers.0.attention.wq.weight.scale" || got.Tensors[1].OutDtype != "U8" ||
+		got.Tensors[2].Name != "layers.0.attention.wq.weight.global_scale" {
+		t.Fatalf("NVFP4 trunk weight plan = %+v", *got)
+	}
+
+	delete(inv.Tensors, "layers.0.attention.wq.weight_scale")
+	if _, err := planNemoChonk(inv, ""); err == nil {
+		t.Fatal("global scale without block scales planned")
+	}
+}
+
+func TestNemoChonkQuantizeTrunkMXFP8(t *testing.T) {
+	dir := writeNemoChonkSource(t, 1)
+	bf16 := func(name string, rows, cols int32) *st.TensorData {
+		return st.NewTensorDataFromBytes(name, "BF16", []int32{rows, cols}, make([]byte, 2*rows*cols))
+	}
+	createTestSafetensors(t, filepath.Join(dir, "consolidated-trunk.safetensors"), []*st.TensorData{
+		bf16("layers.0.attention.wq.weight", 4, 64),
+		bf16("layers.0.attention.w_decay.weight", 2, 64),
+		bf16("layers.2.attention.wo.weight", 4, 64),
+		bf16("layers.2.attention.indexer.wq_b.weight", 4, 64),
+		bf16("layers.3.gate.weight", 2, 64),
+		bf16("layers.3.routed_expert_down_proj.weight", 4, 64),
+		bf16("layers.3.shared_experts.w1.weight", 4, 64),
+		bf16("mtp_layers.0.attention.wq.weight", 4, 64),
+		bf16("mtp_linear.weight", 4, 64),
+		bf16("output.weight", 8, 64),
+		bf16("tok_embeddings.weight", 8, 64),
+	})
+	inv, err := ReadInventory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Classify(inv, "int4"); err == nil {
+		t.Fatal("int4 requantization of NemoChonk accepted")
+	}
+	class, err := Classify(inv, "mxfp8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	specs, err := Plan(inv, class, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(map[string]string)
+	byName := make(map[string]BlobSpec)
+	for _, spec := range specs {
+		got[spec.Name] = spec.Tensors[0].Quantize
+		byName[spec.Name] = spec
+	}
+	want := map[string]string{
+		"layers.0.attention.wq.weight":            "mxfp8",
+		"layers.2.attention.wo.weight":            "mxfp8",
+		"layers.3.routed_expert_down_proj.weight": "mxfp8",
+		"layers.3.shared_experts.w1.weight":       "mxfp8",
+		"output.weight":                           "mxfp8",
+		"layers.0.attention.w_decay.weight":       "",
+		"layers.2.attention.indexer.wq_b.weight":  "",
+		"layers.3.gate.weight":                    "",
+		"tok_embeddings.weight":                   "",
+		"mtp_layers.0.attention.wq.weight":        "",
+		"mtp_linear.weight":                       "",
+		"mtp_norm.weight":                         "",
+	}
+	for name, q := range want {
+		if g, ok := got[name]; !ok || g != q {
+			t.Errorf("%s quantize = %q (planned %v), want %q", name, g, ok, q)
+		}
+	}
+	grid, ok := byName["layers.1.ffn.ffn.w1.weight"]
+	if !ok || grid.Tensors[0].Quantize != "" || grid.Tensors[0].Transform != TransformGridE4M3 {
+		t.Errorf("FP8-grid weight not kept on its grid: %+v", grid)
+	}
+}
+
+func TestNemoChonkIsSafetensorsModelDir(t *testing.T) {
+	if !IsSafetensorsModelDir(writeNemoChonkSource(t, 1)) {
+		t.Fatal("Mistral-native NemoChonk directory not recognized as a safetensors import")
+	}
+}
+
+func TestNemoChonkNVFP4Guards(t *testing.T) {
+	nvfp4 := func(base string) []*st.TensorData {
+		return []*st.TensorData{
+			st.NewTensorDataFromBytes(base+".weight", "U8", []int32{4, 32}, make([]byte, 4*32)),
+			st.NewTensorDataFromBytes(base+".weight_scale", "F8_E4M3", []int32{4, 4}, make([]byte, 4*4)),
+			st.NewTensorDataFromBytes(base+".weight_scale_2", "F32", []int32{}, encodeFloat32s(0.5)),
+		}
+	}
+
+	// The router is read as a plain array, so a quantized router must not import.
+	dir := writeNemoChonkSource(t, 1)
+	createTestSafetensors(t, filepath.Join(dir, "consolidated-router.safetensors"), nvfp4("layers.3.gate"))
+	inv, err := ReadInventory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := planNemoChonk(inv, ""); err == nil {
+		t.Fatal("NVFP4 router planned")
+	}
+
+	// A weight carrying both an FP8 grid sidecar and an NVFP4 global scale
+	// imports as NVFP4; the sidecar is dropped.
+	dir = writeNemoChonkSource(t, 1)
+	tensors := nvfp4("layers.5.attention.wq")
+	tensors = append(tensors, st.NewTensorDataFromBytes("layers.5.attention.wq.qscale_weight", "F32", []int32{4, 2}, encodeFloat32s(1, 1, 1, 1, 1, 1, 1, 1)))
+	createTestSafetensors(t, filepath.Join(dir, "consolidated-both.safetensors"), tensors)
+	if inv, err = ReadInventory(dir); err != nil {
+		t.Fatal(err)
+	}
+	specs, err := planNemoChonk(inv, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, spec := range specs {
+		if strings.HasPrefix(spec.Name, "layers.5.attention.wq") && (spec.Name != "layers.5.attention.wq.weight" || spec.Metadata["quant_type"] != "nvfp4") {
+			t.Fatalf("weight with both scales planned as %s %v", spec.Name, spec.Metadata)
+		}
 	}
 }

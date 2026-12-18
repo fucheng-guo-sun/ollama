@@ -68,6 +68,10 @@ func Classify(inv Inventory, requested string) (Classification, error) {
 		return Classification{Kind: SourceFloat, Quantize: requested}, nil
 
 	case SourcePrequantized:
+		if requested == "mxfp8" && inv.Config.Architecture() == nemoChonkArchitecture {
+			// The experts stay as published; MXFP8 applies to the BF16 trunk.
+			return Classification{Kind: SourcePrequantized, Quantize: requested}, nil
+		}
 		if requested != "" {
 			return Classification{}, fmt.Errorf("cannot requantize an already-quantized source model (requested %q): only bf16/fp16/fp32 sources can be quantized", requested)
 		}

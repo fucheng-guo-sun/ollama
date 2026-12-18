@@ -121,7 +121,7 @@ func Plan(inv Inventory, class Classification, policy quantizePolicy) ([]BlobSpe
 		case "DeepseekV41ForCausalLM":
 			specs, err = planDeepSeekV41(inv)
 		case nemoChonkArchitecture:
-			specs, err = planNemoChonk(inv)
+			specs, err = planNemoChonk(inv, class.Quantize)
 		default:
 			specs, err = planPrequantized(inv)
 		}
