@@ -2,9 +2,11 @@ package nemochonk
 
 import (
 	"encoding/json"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/mlx"
@@ -135,6 +137,24 @@ func TestReferenceLogits(t *testing.T) {
 
 		check := func(name string, got *mlx.Array, from int) { checkRows(name, got, ref.Logits, from) }
 		check("full", forward(ref.IDs, 0, nil), 0)
+
+		// Ranking one query per index block must select the same keys.
+		budget := indexScoreBytes
+		indexScoreBytes = 1
+		check("full, one query per index block", forward(ref.IDs, 0, nil), 0)
+		indexScoreBytes = budget
+
+		// A missing GDP convolution is a load error, not a panic.
+		for name := range tensors {
+			if strings.HasSuffix(name, ".attention.q_conv1d.weight") {
+				broken := maps.Clone(tensors)
+				delete(broken, name)
+				if err := (&Model{cfg: cfg, quant: m.quant}).LoadWeights(broken); err == nil || !strings.Contains(err.Error(), "q_conv1d") {
+					t.Errorf("load without %s: %v", name, err)
+				}
+				break
+			}
+		}
 
 		// The MTP head's first draft step over the shifted sequence: token i+1
 		// with the target's hidden at i, from the reference's hidden states.

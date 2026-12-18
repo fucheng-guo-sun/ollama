@@ -172,11 +172,15 @@ func (l *loader) block(spec BlockSpec) *Block {
 	}
 	if spec.Mixer == 'M' {
 		g := cfg.GDP
-		conv := mlx.Concatenate([]*mlx.Array{
+		convs := []*mlx.Array{
 			l.tensor(mixer + ".attention.q_conv1d.weight"),
 			l.tensor(mixer + ".attention.k_conv1d.weight"),
 			l.tensor(mixer + ".attention.v_conv1d.weight"),
-		}, 0)
+		}
+		if l.err != nil {
+			return blk
+		}
+		conv := mlx.Concatenate(convs, 0)
 		convDim := cfg.gdpConvDim()
 		blk.GDP = &gatedDeltaProduct{
 			WQ:     l.linear(mixer + ".attention.wq"),
