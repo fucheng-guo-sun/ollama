@@ -2,6 +2,7 @@ package nemochonk
 
 import (
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"github.com/ollama/ollama/mlx"
@@ -96,10 +97,12 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 	}
 
 	if l.tensors["mtp_linear.weight"] != nil {
+		// Flash's MTP head has no shortcut MoE, which the draft path lacks.
 		if err := cfg.mtpSupported(); err != nil {
-			return err
+			slog.Warn("NemoChonk MTP head not loaded; decoding without a draft", "error", err)
+		} else {
+			m.MTP = l.mtpHead()
 		}
-		m.MTP = l.mtpHead()
 	}
 
 	m.Blocks = make([]*Block, len(cfg.Blocks))
