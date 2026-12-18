@@ -17,7 +17,10 @@ import (
 func writeNemoChonkSource(t *testing.T, experts int) string {
 	t.Helper()
 	dir := t.TempDir()
-	params := map[string]any{"dim": 64, "hybrid_layer_pattern": "M-ME", "gdp": map[string]any{"n_qk_heads": 2}, "moe": map[string]any{"num_experts": experts}}
+	params := map[string]any{
+		"dim": 64, "hybrid_layer_pattern": "M-ME", "gdp": map[string]any{"n_qk_heads": 2},
+		"moe": map[string]any{"num_experts": experts}, "mtp": map[string]any{"n_layers": 1, "is_moe": true},
+	}
 	data, err := json.Marshal(params)
 	if err != nil {
 		t.Fatal(err)
@@ -49,7 +52,7 @@ func writeNemoChonkSource(t *testing.T, experts int) string {
 		bf16("mtp_norm.weight", 64),
 	}
 	for e := range experts {
-		for _, root := range []string{"layers.3", "mtp_layers.0"} {
+		for _, root := range []string{"layers.2", "mtp_layers.0"} {
 			prefix := root + ".experts." + string(rune('0'+e))
 			tensors = append(tensors,
 				u8(prefix+".w1.weight", 8, 16, byte(e)),
@@ -104,7 +107,7 @@ func TestNemoChonkImportPlan(t *testing.T) {
 		names = append(names, name)
 	}
 	slices.Sort(names)
-	want := []string{"layers.1.ffn.ffn.w1.weight", "layers.3.experts.w1.weight", "layers.3.experts.w2.weight", "mtp_layers.0.experts.w1.weight", "mtp_layers.0.experts.w2.weight", "mtp_norm.weight"}
+	want := []string{"layers.1.ffn.ffn.w1.weight", "layers.2.experts.w1.weight", "layers.2.experts.w2.weight", "mtp_layers.0.experts.w1.weight", "mtp_layers.0.experts.w2.weight", "mtp_norm.weight"}
 	if !slices.Equal(names, want) {
 		t.Fatalf("blobs = %v, want %v", names, want)
 	}
@@ -116,7 +119,7 @@ func TestNemoChonkImportPlan(t *testing.T) {
 		t.Fatalf("FP8-scaled trunk weight plan = %+v", dense)
 	}
 
-	w1 := byName["layers.3.experts.w1.weight"]
+	w1 := byName["layers.2.experts.w1.weight"]
 	if w1.Metadata["quant_type"] != "mxfp4" || w1.Metadata["group_size"] != "32" {
 		t.Fatalf("expert metadata = %v", w1.Metadata)
 	}
@@ -127,10 +130,10 @@ func TestNemoChonkImportPlan(t *testing.T) {
 	if weight.Transform != TransformStackExperts || weight.OutDtype != "U32" || !slices.Equal(weight.OutShape, []int32{2, 8, 4}) {
 		t.Fatalf("stacked weight = %s %s %v", weight.Transform, weight.OutDtype, weight.OutShape)
 	}
-	if scale.Name != "layers.3.experts.w1.weight.scale" || scale.OutDtype != "U8" || !slices.Equal(scale.OutShape, []int32{2, 8, 1}) {
+	if scale.Name != "layers.2.experts.w1.weight.scale" || scale.OutDtype != "U8" || !slices.Equal(scale.OutShape, []int32{2, 8, 1}) {
 		t.Fatalf("stacked scale = %s %s %v", scale.Name, scale.OutDtype, scale.OutShape)
 	}
-	if weight.Sources[0].Name != "layers.3.experts.0.w1.weight" || weight.Sources[1].Name != "layers.3.experts.1.w1.weight" {
+	if weight.Sources[0].Name != "layers.2.experts.0.w1.weight" || weight.Sources[1].Name != "layers.2.experts.1.w1.weight" {
 		t.Fatalf("experts stacked out of order: %s, %s", weight.Sources[0].Name, weight.Sources[1].Name)
 	}
 }
@@ -141,7 +144,7 @@ func TestNemoChonkImportRejectsGaps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	delete(inv.Tensors, "layers.3.experts.0.w2.weight_scale")
+	delete(inv.Tensors, "layers.2.experts.0.w2.weight_scale")
 	if _, err := planNemoChonk(inv, ""); err == nil {
 		t.Fatal("expert without a scale planned")
 	}
@@ -150,8 +153,8 @@ func TestNemoChonkImportRejectsGaps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	delete(inv.Tensors, "layers.3.experts.0.w1.weight")
-	delete(inv.Tensors, "layers.3.experts.0.w1.weight_scale")
+	delete(inv.Tensors, "layers.2.experts.0.w1.weight")
+	delete(inv.Tensors, "layers.2.experts.0.w1.weight_scale")
 	if _, err := planNemoChonk(inv, ""); err == nil {
 		t.Fatal("bank missing expert 0 planned")
 	}
@@ -161,10 +164,39 @@ func TestNemoChonkImportRejectsGaps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	delete(inv.Tensors, "layers.3.experts.1.w2.weight")
-	delete(inv.Tensors, "layers.3.experts.1.w2.weight_scale")
+	delete(inv.Tensors, "layers.2.experts.1.w2.weight")
+	delete(inv.Tensors, "layers.2.experts.1.w2.weight_scale")
 	if _, err := planNemoChonk(inv, ""); err == nil {
 		t.Fatal("w2 bank missing its last expert planned")
+	}
+
+	// Renamed projections and a routed layer without banks are refused too.
+	inv, err = ReadInventory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tensor := range inv.Tensors {
+		if strings.HasPrefix(name, "layers.2.experts.") && strings.Contains(name, ".w2.") {
+			delete(inv.Tensors, name)
+			renamed := strings.Replace(name, ".w2.", ".w3.", 1)
+			tensor.Name = renamed
+			inv.Tensors[renamed] = tensor
+		}
+	}
+	if _, err := planNemoChonk(inv, ""); err == nil {
+		t.Fatal("w3 bank planned in place of w2")
+	}
+	inv, err = ReadInventory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name := range inv.Tensors {
+		if strings.HasPrefix(name, "layers.2.experts.") {
+			delete(inv.Tensors, name)
+		}
+	}
+	if _, err := planNemoChonk(inv, ""); err == nil {
+		t.Fatal("routed layer without expert banks planned")
 	}
 }
 

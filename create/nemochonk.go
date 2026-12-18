@@ -154,23 +154,45 @@ func planNemoChonk(inv Inventory, trunk string) ([]BlobSpec, error) {
 	}
 
 	var params struct {
-		MoE struct {
+		Pattern string `json:"hybrid_layer_pattern"`
+		MoE     struct {
 			NumExperts int `json:"num_experts"`
 		} `json:"moe"`
+		MTP *struct {
+			NumLayers int  `json:"n_layers"`
+			IsMoE     bool `json:"is_moe"`
+		} `json:"mtp"`
 	}
-	if len(banks) > 0 {
-		if err := json.Unmarshal(inv.RawConfig, &params); err != nil || params.MoE.NumExperts <= 0 {
-			return nil, fmt.Errorf("NemoChonk checkpoint has expert weights but no moe.num_experts")
+	if err := json.Unmarshal(inv.RawConfig, &params); err != nil {
+		return nil, fmt.Errorf("parse NemoChonk params: %w", err)
+	}
+	// Every MoE layer, filed under its mixer's sublayer, and an MoE MTP head
+	// need exactly a w1 and a w2 bank.
+	want := make(map[string]bool)
+	for i := range len(params.Pattern) {
+		if params.Pattern[i] == 'E' && i > 0 {
+			want[fmt.Sprintf("layers.%d.experts", i-1)] = true
 		}
 	}
-	groups := make(map[string][]string)
-	for key := range banks {
-		group, _, _ := strings.Cut(key, ".experts.")
-		groups[group] = append(groups[group], key)
+	if params.MTP != nil && params.MTP.IsMoE {
+		for i := range params.MTP.NumLayers {
+			want[fmt.Sprintf("mtp_layers.%d.experts", i)] = true
+		}
 	}
-	for group, keys := range groups {
-		if len(keys) != 2 {
-			return nil, fmt.Errorf("NemoChonk experts of %s lack a w1 or w2 bank", group)
+	if len(want) > 0 && params.MoE.NumExperts <= 0 {
+		return nil, fmt.Errorf("NemoChonk checkpoint has MoE layers but no moe.num_experts")
+	}
+	for group := range want {
+		for _, proj := range []string{"w1", "w2"} {
+			if banks[group+"."+proj] == nil {
+				return nil, fmt.Errorf("NemoChonk layer %s has no %s expert bank", strings.TrimSuffix(group, ".experts"), proj)
+			}
+		}
+	}
+	for key := range banks {
+		group, proj, _ := strings.Cut(key, ".experts.")
+		if !want[group+".experts"] || (proj != "w1" && proj != "w2") {
+			return nil, fmt.Errorf("NemoChonk expert bank %s is not one the hybrid pattern expects", key)
 		}
 	}
 	for _, key := range sortedKeys(banks) {
