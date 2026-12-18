@@ -195,6 +195,23 @@ func planNemoChonk(inv Inventory, trunk string) ([]BlobSpec, error) {
 			return nil, fmt.Errorf("NemoChonk expert bank %s is not one the hybrid pattern expects", key)
 		}
 	}
+	// W1 maps the routed latent to the expert hidden width and W2 back; each
+	// packed byte holds two values.
+	for group := range want {
+		w1, ok1 := banks[group+".w1"][0]
+		w2, ok2 := banks[group+".w2"][0]
+		if !ok1 || !ok2 {
+			continue // the bank checks below name the missing expert
+		}
+		hidden, latent := w1.Shape[0], w1.Shape[1]*2
+		if len(w2.Shape) != 2 || w2.Shape[0] != latent || w2.Shape[1]*2 != hidden {
+			return nil, fmt.Errorf("NemoChonk experts of %s do not chain: w1 %v, w2 %v", group, w1.Shape, w2.Shape)
+		}
+		layer := strings.TrimSuffix(group, ".experts")
+		if down, ok := inv.Tensors[layer+".routed_expert_down_proj.weight"]; ok && (len(down.Shape) != 2 || down.Shape[0] != latent) {
+			return nil, fmt.Errorf("NemoChonk experts of %s take %d latent values, but the routed projection gives %v", group, latent, down.Shape)
+		}
+	}
 	for _, key := range sortedKeys(banks) {
 		experts := banks[key]
 		count := params.MoE.NumExperts

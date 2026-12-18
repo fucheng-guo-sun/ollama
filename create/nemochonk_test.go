@@ -55,8 +55,8 @@ func writeNemoChonkSource(t *testing.T, experts int) string {
 		for _, root := range []string{"layers.2", "mtp_layers.0"} {
 			prefix := root + ".experts." + string(rune('0'+e))
 			tensors = append(tensors,
-				u8(prefix+".w1.weight", 8, 16, byte(e)),
-				u8(prefix+".w1.weight_scale", 8, 1, 127),
+				u8(prefix+".w1.weight", 32, 16, byte(e)),
+				u8(prefix+".w1.weight_scale", 32, 1, 127),
 				u8(prefix+".w2.weight", 32, 16, byte(e)),
 				u8(prefix+".w2.weight_scale", 32, 1, 126),
 			)
@@ -127,10 +127,10 @@ func TestNemoChonkImportPlan(t *testing.T) {
 		t.Fatalf("expert bank has %d tensors, want weight and scale", len(w1.Tensors))
 	}
 	weight, scale := w1.Tensors[0], w1.Tensors[1]
-	if weight.Transform != TransformStackExperts || weight.OutDtype != "U32" || !slices.Equal(weight.OutShape, []int32{2, 8, 4}) {
+	if weight.Transform != TransformStackExperts || weight.OutDtype != "U32" || !slices.Equal(weight.OutShape, []int32{2, 32, 4}) {
 		t.Fatalf("stacked weight = %s %s %v", weight.Transform, weight.OutDtype, weight.OutShape)
 	}
-	if scale.Name != "layers.2.experts.w1.weight.scale" || scale.OutDtype != "U8" || !slices.Equal(scale.OutShape, []int32{2, 8, 1}) {
+	if scale.Name != "layers.2.experts.w1.weight.scale" || scale.OutDtype != "U8" || !slices.Equal(scale.OutShape, []int32{2, 32, 1}) {
 		t.Fatalf("stacked scale = %s %s %v", scale.Name, scale.OutDtype, scale.OutShape)
 	}
 	if weight.Sources[0].Name != "layers.2.experts.0.w1.weight" || weight.Sources[1].Name != "layers.2.experts.1.w1.weight" {
@@ -168,6 +168,21 @@ func TestNemoChonkImportRejectsGaps(t *testing.T) {
 	delete(inv.Tensors, "layers.2.experts.1.w2.weight_scale")
 	if _, err := planNemoChonk(inv, ""); err == nil {
 		t.Fatal("w2 bank missing its last expert planned")
+	}
+
+	// W1 emitting 8 features where W2 takes 32 must not chain.
+	inv, err = ReadInventory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tensor := range inv.Tensors {
+		if strings.HasPrefix(name, "layers.2.experts.") && strings.Contains(name, ".w1.") {
+			tensor.Shape = []int32{8, tensor.Shape[1]}
+			inv.Tensors[name] = tensor
+		}
+	}
+	if _, err := planNemoChonk(inv, ""); err == nil || !strings.Contains(err.Error(), "do not chain") {
+		t.Fatalf("mismatched W1 and W2 planned: %v", err)
 	}
 
 	// Renamed projections and a routed layer without banks are refused too.
