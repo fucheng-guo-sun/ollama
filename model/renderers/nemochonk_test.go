@@ -1,21 +1,17 @@
 package renderers
 
 import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/mlxrunner/tokenizer"
 )
-
-func nemoChonkWeatherTool() api.Tool {
-	props := api.NewToolPropertiesMap()
-	props.Set("city", api.ToolProperty{Type: api.PropertyType{"string"}})
-	return api.Tool{Type: "function", Function: api.ToolFunction{
-		Name:        "get_weather",
-		Description: "Get weather",
-		Parameters:  api.ToolFunctionParameters{Type: "object", Required: []string{"city"}, Properties: props},
-	}}
-}
 
 func nemoChonkCall(name string, kv ...any) api.ToolCall {
 	args := api.NewToolCallFunctionArguments()
@@ -25,76 +21,150 @@ func nemoChonkCall(name string, kv ...any) api.ToolCall {
 	return api.ToolCall{Function: api.ToolCallFunction{Name: name, Arguments: args}}
 }
 
-// The expected prompts are mistral_common 2.0.0rc1's v15 encodings of the
-// same conversations, except that Ollama writes a tool's "required" before
-// its "properties".
-func TestNemoChonkRenderer(t *testing.T) {
-	const tools = `[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "get_weather", "description": "Get weather", "parameters": {"type": "object", "required": ["city"], "properties": {"city": {"type": "string"}}}}}][/AVAILABLE_TOOLS]`
-	cases := []struct {
-		name     string
-		messages []api.Message
-		tools    []api.Tool
-		think    *api.ThinkValue
-		want     string
-	}{
-		{
-			name:     "default effort",
-			messages: []api.Message{{Role: "user", Content: "Hi"}},
-			want:     `<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]Hi[/INST]`,
-		},
-		{
-			name:     "system prompts and low effort",
-			messages: []api.Message{{Role: "system", Content: "S1"}, {Role: "system", Content: "S2"}, {Role: "user", Content: "Hi"}},
-			think:    &api.ThinkValue{Value: "low"},
-			want:     `<s>[SYSTEM_PROMPT]S1[/SYSTEM_PROMPT][SYSTEM_PROMPT]S2[/SYSTEM_PROMPT][MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]Hi[/INST]`,
-		},
-		{
-			name: "tool calls and results",
-			messages: []api.Message{
-				{Role: "user", Content: "Weather in Paris and Rome?"},
-				{Role: "assistant", Content: "Checking.", ToolCalls: []api.ToolCall{nemoChonkCall("get_weather", "city", "Paris", "n", []any{1, 2}), nemoChonkCall("get_weather", "city", "Rome")}},
-				{Role: "tool", Content: "Sunny"},
-				{Role: "tool", Content: "Rain"},
-				{Role: "assistant", Content: "Paris sunny, Rome rain."},
-				{Role: "user", Content: "Thanks"},
-			},
-			tools: []api.Tool{nemoChonkWeatherTool()},
-			think: &api.ThinkValue{Value: "max"},
-			want: `<s>` + tools + `[MODEL_SETTINGS]{"reasoning_effort": "max"}[/MODEL_SETTINGS][INST]Weather in Paris and Rome?[/INST]Checking.[TOOL_CALLS]get_weather[ARGS]{"city": "Paris", "n": [1, 2]}[TOOL_CALLS]get_weather[ARGS]{"city": "Rome"}</s>` +
-				`[TOOL_RESULTS]Sunny[/TOOL_RESULTS][TOOL_RESULTS]Rain[/TOOL_RESULTS]Paris sunny, Rome rain.</s>[INST]Thanks[/INST]`,
-		},
-		{
-			name: "earlier reasoning is kept",
-			messages: []api.Message{
-				{Role: "user", Content: "Q"},
-				{Role: "assistant", Thinking: "plan", ToolCalls: []api.ToolCall{nemoChonkCall("get_weather")}},
-				{Role: "tool", Content: "x"},
-			},
-			tools: []api.Tool{nemoChonkWeatherTool()},
-			want:  `<s>` + tools + `[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]Q[/INST][THINK]plan[/THINK][TOOL_CALLS]get_weather[ARGS]{}</s>[TOOL_RESULTS]x[/TOOL_RESULTS]`,
-		},
-		{
-			name:     "thinking in a finished turn",
-			messages: []api.Message{{Role: "user", Content: "A"}, {Role: "assistant", Thinking: "hmm", Content: "B"}, {Role: "user", Content: "C"}},
-			want:     `<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]A[/INST][THINK]hmm[/THINK]B</s>[INST]C[/INST]`,
-		},
-		{
-			name:     "prefill",
-			messages: []api.Message{{Role: "user", Content: "Hi"}, {Role: "assistant", Content: "Hel"}},
-			think:    &api.ThinkValue{Value: true},
-			want:     `<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]Hi[/INST]Hel`,
-		},
+type nemoChonkV15Case struct {
+	Name     string        `json:"name"`
+	Messages []api.Message `json:"messages"`
+	Tools    []api.Tool    `json:"tools,omitempty"`
+	Think    any           `json:"think"`
+	Prompt   string        `json:"prompt"`
+	IDs      []int32       `json:"ids"`
+}
+
+// TestNemoChonkV15Prompts compares the renderer with mistral_common
+// 2.0.0rc1's v15 encodings of the same conversations, saved in testdata.
+// Ollama always writes a tool's "required" before its "properties", so the
+// saved tools do too. VERIFY_MISTRAL_COMMON=1 re-encodes the cases with the
+// python3 on PATH, and NEMOCHONK_TEKKEN_JSON (the checkpoint's tekken.json)
+// also compares token IDs.
+func TestNemoChonkV15Prompts(t *testing.T) {
+	data, err := os.ReadFile("testdata/nemochonk_v15_prompts.json")
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got, err := (&NemoChonkRenderer{}).Render(tc.messages, tc.tools, tc.think)
+	var cases []nemoChonkV15Case
+	if err := json.Unmarshal(data, &cases); err != nil {
+		t.Fatal(err)
+	}
+	tekken := os.Getenv("NEMOCHONK_TEKKEN_JSON")
+	if os.Getenv("VERIFY_MISTRAL_COMMON") != "" {
+		if tekken == "" {
+			t.Fatal("VERIFY_MISTRAL_COMMON needs NEMOCHONK_TEKKEN_JSON")
+		}
+		verifyNemoChonkV15Cases(t, cases, tekken)
+	}
+	var tok *tokenizer.Tokenizer
+	if tekken != "" {
+		data, err := os.ReadFile(tekken)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tok, err = tokenizer.LoadTekken(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range cases {
+		t.Run(c.Name, func(t *testing.T) {
+			var think *api.ThinkValue
+			if c.Think != nil {
+				think = &api.ThinkValue{Value: c.Think}
+			}
+			got, err := (&NemoChonkRenderer{}).Render(c.Messages, c.Tools, think)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got != tc.want {
-				t.Errorf("Render =\n%s\nwant\n%s", got, tc.want)
+			if got != c.Prompt {
+				t.Fatalf("Render =\n%q\nwant\n%q", got, c.Prompt)
+			}
+			if tok == nil {
+				return
+			}
+			if strings.HasPrefix(c.Name, "literal_control") {
+				// The runner tokenizes the whole prompt, so message text that
+				// spells a control token becomes that token.
+				t.Skip("literal control spellings are tokenized as control tokens")
+			}
+			if ids := tok.Encode(got, false); !slices.Equal(ids, c.IDs) {
+				t.Fatalf("token IDs differ\ngot  %v\nwant %v", ids, c.IDs)
 			}
 		})
+	}
+}
+
+// verifyNemoChonkV15Cases re-encodes the saved cases with mistral_common.
+func verifyNemoChonkV15Cases(t *testing.T, cases []nemoChonkV15Case, tekken string) {
+	t.Helper()
+	in, err := json.Marshal(cases)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("python3", "-I", "-c", nemoChonkV15Script, tekken)
+	cmd.Stdin = bytes.NewReader(in)
+	cmd.Stderr = os.Stderr
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("mistral_common: %v", err)
+	}
+	var encoded []struct {
+		Prompt string  `json:"prompt"`
+		IDs    []int32 `json:"ids"`
+	}
+	if err := json.Unmarshal(out, &encoded); err != nil {
+		t.Fatal(err)
+	}
+	for i, c := range cases {
+		if encoded[i].Prompt != c.Prompt || !slices.Equal(encoded[i].IDs, c.IDs) {
+			t.Errorf("%s: saved encoding differs from mistral_common:\n%q", c.Name, encoded[i].Prompt)
+		}
+	}
+}
+
+// nemoChonkV15Script maps Ollama's chat messages to mistral_common's and
+// prints each case's encoding, special tokens spelled out.
+const nemoChonkV15Script = `
+import json, sys
+from mistral_common.protocol.instruct.request import ChatCompletionRequest
+from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
+
+tok = MistralTokenizer.from_file(sys.argv[1])
+inner = tok.instruct_tokenizer.tokenizer
+out = []
+for case in json.load(sys.stdin):
+    messages = []
+    for m in case["messages"]:
+        if m["role"] == "tool":
+            messages.append({"role": "tool", "tool_call_id": m["tool_call_id"], "name": m["tool_name"], "content": m["content"]})
+        elif m["role"] == "assistant":
+            content = [{"type": "thinking", "thinking": m["thinking"]}] if m.get("thinking") else []
+            content += [{"type": "text", "text": m["content"]}] if m.get("content") else []
+            calls = [{"id": c["id"], "type": "function", "function": {"name": c["function"]["name"], "arguments": json.dumps(c["function"]["arguments"])}} for c in m.get("tool_calls", [])]
+            messages.append({"role": "assistant", "content": content or None, "tool_calls": calls or None})
+        else:
+            messages.append({"role": m["role"], "content": m.get("content", "")})
+    if messages[-1]["role"] == "assistant" and not messages[-1]["tool_calls"]:
+        messages[-1]["prefix"] = True
+    request = {"messages": messages, "reasoning_effort": case["think"]}
+    if case.get("tools"):
+        request["tools"] = case["tools"]
+    ids = tok.encode_chat_completion(ChatCompletionRequest(**request)).tokens
+    prompt = "".join(inner.id_to_piece(i) if i < inner.num_special_tokens else inner.decode([i]) for i in ids)
+    out.append({"prompt": prompt, "ids": ids})
+json.dump(out, sys.stdout, ensure_ascii=False)
+`
+
+// Ollama clients may send tool results without IDs; those keep their order.
+func TestNemoChonkRendererResultsWithoutIDs(t *testing.T) {
+	messages := []api.Message{
+		{Role: "user", Content: "Paris and Rome?"},
+		{Role: "assistant", ToolCalls: []api.ToolCall{nemoChonkCall("get_weather", "city", "Paris"), nemoChonkCall("get_weather", "city", "Rome")}},
+		{Role: "tool", Content: "Sun"},
+		{Role: "tool", Content: "Rain"},
+	}
+	got, err := (&NemoChonkRenderer{}).Render(messages, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "[TOOL_RESULTS]Sun[/TOOL_RESULTS][TOOL_RESULTS]Rain[/TOOL_RESULTS]"; !strings.HasSuffix(got, want) {
+		t.Errorf("Render = %q, want suffix %q", got, want)
 	}
 }
 

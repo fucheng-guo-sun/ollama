@@ -2,6 +2,7 @@ package renderers
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/ollama/ollama/api"
@@ -61,37 +62,85 @@ func (*NemoChonkRenderer) Render(messages []api.Message, tools []api.Tool, think
 	}
 	b.WriteString(`[MODEL_SETTINGS]{"reasoning_effort": "` + effort + `"}[/MODEL_SETTINGS]`)
 
-	for i, message := range messages[first:] {
-		if len(message.Images) > 0 {
-			return "", fmt.Errorf("nemochonk: image input is not supported yet")
-		}
-		last := first+i == len(messages)-1
-		switch message.Role {
-		case "system":
-			b.WriteString("[SYSTEM_PROMPT]" + message.Content + "[/SYSTEM_PROMPT]")
-		case "user":
-			b.WriteString("[INST]" + message.Content + "[/INST]")
-		case "assistant":
-			if message.Thinking != "" {
-				b.WriteString("[THINK]" + message.Thinking + "[/THINK]")
+	// Like mistral_common's v15 normalizer, consecutive messages of one role
+	// form one turn, and a turn's tool results follow its calls' order.
+	var callIDs []string
+	for i := first; i < len(messages); {
+		j := i
+		for j < len(messages) && messages[j].Role == messages[i].Role {
+			if len(messages[j].Images) > 0 {
+				return "", fmt.Errorf("nemochonk: image input is not supported yet")
 			}
-			b.WriteString(message.Content)
-			for _, call := range message.ToolCalls {
+			j++
+		}
+		turn := messages[i:j]
+		switch messages[i].Role {
+		case "system":
+			for _, m := range turn {
+				b.WriteString("[SYSTEM_PROMPT]" + m.Content + "[/SYSTEM_PROMPT]")
+			}
+		case "user":
+			var texts []string
+			for _, m := range turn {
+				if m.Content != "" {
+					texts = append(texts, m.Content)
+				}
+			}
+			b.WriteString("[INST]" + strings.Join(texts, "\n\n") + "[/INST]")
+		case "assistant":
+			var calls []api.ToolCall
+			text := false // the turn's last chunk is text, so the next text is a new paragraph
+			for _, m := range turn {
+				if m.Thinking != "" {
+					b.WriteString("[THINK]" + m.Thinking + "[/THINK]")
+					text = false
+				}
+				if m.Content != "" {
+					if text {
+						b.WriteString("\n\n")
+					}
+					b.WriteString(m.Content)
+					text = true
+				}
+				calls = append(calls, m.ToolCalls...)
+			}
+			for _, call := range calls {
 				args, err := PythonJSON(call.Function.Arguments, 0)
 				if err != nil {
 					return "", err
 				}
 				b.WriteString("[TOOL_CALLS]" + call.Function.Name + "[ARGS]" + args)
+				callIDs = append(callIDs, call.ID)
 			}
-			// A final assistant message is a prefill the model continues.
-			if !last || len(message.ToolCalls) > 0 {
+			// A final assistant turn is a prefill the model continues.
+			if j < len(messages) || len(calls) > 0 {
 				b.WriteString("</s>")
 			}
 		case "tool":
-			b.WriteString("[TOOL_RESULTS]" + message.Content + "[/TOOL_RESULTS]")
+			// The format carries no call IDs, so results must follow the calls'
+			// order. Results with an unknown ID keep their order, after the rest.
+			order := make(map[string]int, len(callIDs))
+			for k, id := range callIDs {
+				if id != "" {
+					order[id] = k
+				}
+			}
+			rank := func(m api.Message) int {
+				if k, ok := order[m.ToolCallID]; ok && m.ToolCallID != "" {
+					return k
+				}
+				return len(callIDs)
+			}
+			results := slices.Clone(turn)
+			slices.SortStableFunc(results, func(x, y api.Message) int { return rank(x) - rank(y) })
+			for _, m := range results {
+				b.WriteString("[TOOL_RESULTS]" + m.Content + "[/TOOL_RESULTS]")
+			}
+			callIDs = nil
 		default:
-			return "", fmt.Errorf("nemochonk: unsupported role %q", message.Role)
+			return "", fmt.Errorf("nemochonk: unsupported role %q", messages[i].Role)
 		}
+		i = j
 	}
 	return b.String(), nil
 }
