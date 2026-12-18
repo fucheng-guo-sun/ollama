@@ -51,6 +51,9 @@ func (m *shortcutMoE) route(x *mlx.Array, cfg *Config) (indices, weights *mlx.Ar
 	return indices, mlx.MulScalar(weights, cfg.MoE.RoutedScale)
 }
 
+// sortedExpertRows is the row count from which the expert gathers sort.
+var sortedExpertRows int32 = 64
+
 func (m *shortcutMoE) Forward(routedIn, sharedIn *mlx.Array, cfg *Config) *mlx.Array {
 	dims := routedIn.Dims()
 	B, L := int32(dims[0]), int32(dims[1])
@@ -65,7 +68,7 @@ func (m *shortcutMoE) Forward(routedIn, sharedIn *mlx.Array, cfg *Config) *mlx.A
 	idxFlat := mlx.Reshape(indices, B*L, topK)
 	// Sorting the token-expert pairs by expert lets the gathers read each
 	// expert once, which pays off for prefill.
-	sorted := B*L >= 64
+	sorted := B*L >= sortedExpertRows
 	var invOrder *mlx.Array
 	if sorted {
 		all := mlx.Flatten(idxFlat)

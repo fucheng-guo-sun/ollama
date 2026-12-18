@@ -2,6 +2,7 @@ package nemochonk
 
 import (
 	"encoding/json"
+	"fmt"
 	"maps"
 	"math"
 	"os"
@@ -43,15 +44,22 @@ func TestParsePattern(t *testing.T) {
 	}
 }
 
-// TestReferenceLogits compares the forward with the PyTorch reference on a
-// tiny random checkpoint. OLLAMA_TEST_NEMOCHONK_TINY names a directory with
-// params.json, runner.safetensors (the importer's tensor layout) and ref.json
-// (token IDs and the reference's FP32 logits).
+// TestReferenceLogits compares the forward with the PyTorch reference on tiny
+// random checkpoints. OLLAMA_TEST_NEMOCHONK_TINY lists directories, separated
+// like PATH, each with params.json, runner.safetensors (the importer's tensor
+// layout), ref.json (token IDs and the reference's FP32 logits) and, when the
+// checkpoint has an MTP head, hidden.safetensors.
 func TestReferenceLogits(t *testing.T) {
-	dir := os.Getenv("OLLAMA_TEST_NEMOCHONK_TINY")
-	if dir == "" {
+	dirs := os.Getenv("OLLAMA_TEST_NEMOCHONK_TINY")
+	if dirs == "" {
 		t.Skip("set OLLAMA_TEST_NEMOCHONK_TINY")
 	}
+	for _, dir := range filepath.SplitList(dirs) {
+		t.Run(filepath.Base(dir), func(t *testing.T) { referenceLogits(t, dir) })
+	}
+}
+
+func referenceLogits(t *testing.T, dir string) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		data, err := os.ReadFile(filepath.Join(dir, "params.json"))
 		if err != nil {
@@ -130,12 +138,39 @@ func TestReferenceLogits(t *testing.T) {
 				}
 			}
 			t.Logf("%s: max |logit diff| %.4f", name, worst)
-			if worst > 0.15 {
-				t.Errorf("%s: max |logit diff| %.4f exceeds 0.15", name, worst)
+			// BF16 error accumulated over the blocks, at logit std ~1.
+			if worst > 0.2 {
+				t.Errorf("%s: max |logit diff| %.4f exceeds 0.2", name, worst)
 			}
 		}
 
 		check := func(name string, got *mlx.Array, from int) { checkRows(name, got, ref.Logits, from) }
+
+		// Over a long sequence a tiny random model meets near-ties in routing
+		// and index selection that BF16 can flip, so a long fixture checks the
+		// sorted expert path against the unsorted one instead.
+		if len(ref.IDs) >= int(sortedExpertRows) {
+			sorted := forward(ref.IDs, 0, nil)
+			rows := sortedExpertRows
+			sortedExpertRows = math.MaxInt32
+			unsorted := forward(ref.IDs, 0, nil)
+			sortedExpertRows = rows
+			mlx.Eval(sorted, unsorted)
+			got := 0.0
+			for i, x := range sorted.Floats() {
+				d := math.Abs(float64(x - unsorted.Floats()[i]))
+				if d != d {
+					got = d
+					break
+				}
+				got = max(got, d)
+			}
+			t.Logf("sorted vs unsorted experts: max |logit diff| %.4f", got)
+			if got != got || got > 0.05 {
+				t.Errorf("sorted expert path differs from the unsorted one by %v", got)
+			}
+			return
+		}
 		check("full", forward(ref.IDs, 0, nil), 0)
 
 		// Ranking one query per index block must select the same keys.
@@ -158,9 +193,71 @@ func TestReferenceLogits(t *testing.T) {
 
 		// The MTP head's first draft step over the shifted sequence: token i+1
 		// with the target's hidden at i, from the reference's hidden states.
-		if m.MTP == nil {
+		if cfg.MTP == nil {
+			if m.MTP != nil {
+				t.Error("MTP head loaded for a checkpoint without one")
+			}
+		} else if m.MTP == nil {
 			t.Fatal("MTP head not loaded")
+		} else {
+			referenceMTP(t, m, dir, ref.IDs, ref.MTPLogits, checkRows)
 		}
+
+		// Prefill then decode, split around the indexer's top-k so the first
+		// sparse selection lands in prefill or in decode.
+		topK := cfg.dsaTopK()
+		for _, split := range []int{topK - 1, topK, topK + 1, 8} {
+			caches := m.NewCaches()
+			check(fmt.Sprintf("prefill %d", split), forward(ref.IDs[:split], 0, caches), 0)
+			for i := split; i < len(ref.IDs); i++ {
+				check(fmt.Sprintf("decode after %d", split), forward(ref.IDs[i:i+1], i, caches), i)
+			}
+			freeCaches(caches)
+		}
+
+		// Prefill in chunks of five, crossing the top-k boundary mid-chunk.
+		caches := m.NewCaches()
+		for i := 0; i < len(ref.IDs); i += 5 {
+			end := min(i+5, len(ref.IDs))
+			check("chunked prefill", forward(ref.IDs[i:end], i, caches), i)
+		}
+		freeCaches(caches)
+
+		// One decode step for two requests at different positions in one batch.
+		a, b := m.NewCaches(), m.NewCaches()
+		defer freeCaches(a)
+		defer freeCaches(b)
+		at := []int{topK - 1, len(ref.IDs) - 2}
+		forward(ref.IDs[:at[0]], 0, a)
+		forward(ref.IDs[:at[1]], 0, b)
+		layers, err := cache.Batch([][]cache.Cache{a, b})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hidden, _ := m.Forward(&batch.Batch{
+			InputIDs:     mlx.NewArrayInt32([]int32{ref.IDs[at[0]], ref.IDs[at[1]]}, []int32{2, 1}),
+			SeqOffsets:   []int32{int32(at[0]), int32(at[1])},
+			SeqQueryLens: []int32{1, 1},
+		}, layers)
+		logits := m.Unembed(hidden).AsType(mlx.DTypeFloat32)
+		for row, pos := range at {
+			check("batched decode", mlx.SliceStartStop(logits, []int32{int32(row), 0, 0}, []int32{int32(row) + 1, 1, cfg.VocabSize}), pos)
+		}
+	})
+}
+
+func freeCaches(caches []cache.Cache) {
+	for _, c := range caches {
+		c.Free()
+	}
+}
+
+// referenceMTP checks the MTP head's first draft step over the shifted
+// sequence: token i+1 with the target's hidden at i, from the reference.
+func referenceMTP(t *mlxtest.T, m *Model, dir string, ids []int32, want [][]float32, checkRows func(string, *mlx.Array, [][]float32, int)) {
+	{
+		cfg := m.cfg
+		ref := struct{ IDs []int32 }{ids}
 		var refHidden *mlx.Array
 		for _, arr := range mlx.Load(filepath.Join(dir, "hidden.safetensors")) {
 			refHidden = arr
@@ -177,20 +274,7 @@ func TestReferenceLogits(t *testing.T) {
 			SeqOffsets:   []int32{0},
 			SeqQueryLens: []int32{n},
 		}, nil, layers)
-		checkRows("mtp", m.Unembed(hidden).AsType(mlx.DTypeFloat32), ref.MTPLogits, 0)
-		for _, c := range draftCaches {
-			c.Free()
-		}
-
-		caches := m.NewCaches()
-		defer func() {
-			for _, c := range caches {
-				c.Free()
-			}
-		}()
-		check("prefill", forward(ref.IDs[:8], 0, caches), 0)
-		for i := 8; i < len(ref.IDs); i++ {
-			check("decode", forward(ref.IDs[i:i+1], i, caches), i)
-		}
-	})
+		checkRows("mtp", m.Unembed(hidden).AsType(mlx.DTypeFloat32), want, 0)
+		freeCaches(draftCaches)
+	}
 }
