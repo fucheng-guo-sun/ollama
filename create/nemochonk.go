@@ -124,6 +124,9 @@ func planNemoChonk(inv Inventory, trunk string) ([]BlobSpec, error) {
 		// Trunk weights published in BF16 with an FP8 block scale run on that
 		// FP8 grid in the reference: import them as MXFP8 on the same grid.
 		if scale, ok := inv.Tensors[strings.TrimSuffix(name, ".weight")+".qscale_weight"]; ok && strings.HasSuffix(name, ".weight") {
+			if !nemoChonkQuantizable(name) {
+				return nil, fmt.Errorf("NemoChonk tensor %s has an FP8 block scale, but the runner reads it unquantized", name)
+			}
 			if t.Dtype != "BF16" || len(t.Shape) != 2 || t.Shape[1]%32 != 0 || scale.Dtype != "F32" ||
 				!slices.Equal(scale.Shape, []int32{t.Shape[0], t.Shape[1] / 32}) {
 				return nil, fmt.Errorf("NemoChonk weight %s (%s %v) has an unsupported FP8 block scale %s %v", name, t.Dtype, t.Shape, scale.Dtype, scale.Shape)
@@ -150,9 +153,32 @@ func planNemoChonk(inv Inventory, trunk string) ([]BlobSpec, error) {
 		}
 	}
 
+	var params struct {
+		MoE struct {
+			NumExperts int `json:"num_experts"`
+		} `json:"moe"`
+	}
+	if len(banks) > 0 {
+		if err := json.Unmarshal(inv.RawConfig, &params); err != nil || params.MoE.NumExperts <= 0 {
+			return nil, fmt.Errorf("NemoChonk checkpoint has expert weights but no moe.num_experts")
+		}
+	}
+	groups := make(map[string][]string)
+	for key := range banks {
+		group, _, _ := strings.Cut(key, ".experts.")
+		groups[group] = append(groups[group], key)
+	}
+	for group, keys := range groups {
+		if len(keys) != 2 {
+			return nil, fmt.Errorf("NemoChonk experts of %s lack a w1 or w2 bank", group)
+		}
+	}
 	for _, key := range sortedKeys(banks) {
 		experts := banks[key]
-		count := len(experts)
+		count := params.MoE.NumExperts
+		if len(experts) != count {
+			return nil, fmt.Errorf("NemoChonk expert bank %s has %d experts, want %d", key, len(experts), count)
+		}
 		weights := make([]SourceTensor, count)
 		scales := make([]SourceTensor, count)
 		for i := range count {

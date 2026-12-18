@@ -17,7 +17,7 @@ import (
 func writeNemoChonkSource(t *testing.T, experts int) string {
 	t.Helper()
 	dir := t.TempDir()
-	params := map[string]any{"dim": 64, "hybrid_layer_pattern": "M-ME", "gdp": map[string]any{"n_qk_heads": 2}}
+	params := map[string]any{"dim": 64, "hybrid_layer_pattern": "M-ME", "gdp": map[string]any{"n_qk_heads": 2}, "moe": map[string]any{"num_experts": experts}}
 	data, err := json.Marshal(params)
 	if err != nil {
 		t.Fatal(err)
@@ -47,17 +47,17 @@ func writeNemoChonkSource(t *testing.T, experts int) string {
 		st.NewTensorDataFromBytes("layers.1.ffn.ffn.w1.qscale_weight", "F32", []int32{4, 2}, encodeFloat32s(1, 1, 1, 1, 1, 1, 1, 1)),
 		bf16("vision_encoder.ln_pre.weight", 8),
 		bf16("mtp_norm.weight", 64),
-		u8("mtp_layers.0.experts.0.w1.weight", 8, 16, 1),
-		u8("mtp_layers.0.experts.0.w1.weight_scale", 8, 1, 127),
 	}
 	for e := range experts {
-		prefix := "layers.3.experts." + string(rune('0'+e))
-		tensors = append(tensors,
-			u8(prefix+".w1.weight", 8, 16, byte(e)),
-			u8(prefix+".w1.weight_scale", 8, 1, 127),
-			u8(prefix+".w2.weight", 32, 16, byte(e)),
-			u8(prefix+".w2.weight_scale", 32, 1, 126),
-		)
+		for _, root := range []string{"layers.3", "mtp_layers.0"} {
+			prefix := root + ".experts." + string(rune('0'+e))
+			tensors = append(tensors,
+				u8(prefix+".w1.weight", 8, 16, byte(e)),
+				u8(prefix+".w1.weight_scale", 8, 1, 127),
+				u8(prefix+".w2.weight", 32, 16, byte(e)),
+				u8(prefix+".w2.weight_scale", 32, 1, 126),
+			)
+		}
 	}
 	createTestSafetensors(t, filepath.Join(dir, "consolidated.safetensors"), tensors)
 	return dir
@@ -104,7 +104,7 @@ func TestNemoChonkImportPlan(t *testing.T) {
 		names = append(names, name)
 	}
 	slices.Sort(names)
-	want := []string{"layers.1.ffn.ffn.w1.weight", "layers.3.experts.w1.weight", "layers.3.experts.w2.weight", "mtp_layers.0.experts.w1.weight", "mtp_norm.weight"}
+	want := []string{"layers.1.ffn.ffn.w1.weight", "layers.3.experts.w1.weight", "layers.3.experts.w2.weight", "mtp_layers.0.experts.w1.weight", "mtp_layers.0.experts.w2.weight", "mtp_norm.weight"}
 	if !slices.Equal(names, want) {
 		t.Fatalf("blobs = %v, want %v", names, want)
 	}
@@ -154,6 +154,17 @@ func TestNemoChonkImportRejectsGaps(t *testing.T) {
 	delete(inv.Tensors, "layers.3.experts.0.w1.weight_scale")
 	if _, err := planNemoChonk(inv, ""); err == nil {
 		t.Fatal("bank missing expert 0 planned")
+	}
+
+	// A bank one expert short must not pass by counting what it has.
+	inv, err = ReadInventory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(inv.Tensors, "layers.3.experts.1.w2.weight")
+	delete(inv.Tensors, "layers.3.experts.1.w2.weight_scale")
+	if _, err := planNemoChonk(inv, ""); err == nil {
+		t.Fatal("w2 bank missing its last expert planned")
 	}
 }
 
@@ -308,6 +319,19 @@ func TestNemoChonkNVFP4Guards(t *testing.T) {
 	}
 	if _, err := planNemoChonk(inv, ""); err == nil {
 		t.Fatal("NVFP4 router planned")
+	}
+
+	// The FP8 grid path is refused on the router too.
+	dir = writeNemoChonkSource(t, 1)
+	createTestSafetensors(t, filepath.Join(dir, "consolidated-router-fp8.safetensors"), []*st.TensorData{
+		st.NewTensorDataFromBytes("layers.3.gate.weight", "BF16", []int32{2, 64}, make([]byte, 2*2*64)),
+		st.NewTensorDataFromBytes("layers.3.gate.qscale_weight", "F32", []int32{2, 2}, encodeFloat32s(1, 1, 1, 1)),
+	})
+	if inv, err = ReadInventory(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := planNemoChonk(inv, ""); err == nil {
+		t.Fatal("FP8-grid router planned")
 	}
 
 	// A weight carrying both an FP8 grid sidecar and an NVFP4 global scale
