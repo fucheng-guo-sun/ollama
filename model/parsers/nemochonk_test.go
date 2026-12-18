@@ -1,6 +1,9 @@
 package parsers
 
 import (
+	"strings"
+
+	"github.com/ollama/ollama/types/model"
 	"testing"
 
 	"github.com/ollama/ollama/api"
@@ -49,5 +52,64 @@ func TestNemoChonkParserAnswerWithoutReasoning(t *testing.T) {
 	}
 	if content != "Just an answer." || thinking != "" {
 		t.Errorf("content %q thinking %q", content, thinking)
+	}
+}
+
+func nemoChonkParse(t *testing.T, chunks []string, setup func(Parser)) (string, string, []api.ToolCall) {
+	t.Helper()
+	p := ParserForName("nemochonk")
+	p.Init([]api.Tool{{Function: api.ToolFunction{Name: "get_weather"}}}, nil, nil)
+	if setup != nil {
+		setup(p)
+	}
+	var content, thinking string
+	var calls []api.ToolCall
+	for i, chunk := range chunks {
+		c, th, tc, err := p.Add(chunk, i == len(chunks)-1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		content += c
+		thinking += th
+		calls = append(calls, tc...)
+	}
+	return content, thinking, calls
+}
+
+func TestNemoChonkParserChunking(t *testing.T) {
+	const out = "[THINK]plan[/THINK]checking[TOOL_CALLS]get_weather[ARGS]{}"
+	for _, chunks := range [][]string{
+		{out},
+		{"[THINK]plan[/THINK]checking", "[TOOL_CALLS]get_weather[ARGS]{}"},
+		strings.Split(out, ""),
+	} {
+		content, thinking, calls := nemoChonkParse(t, chunks, nil)
+		if thinking != "plan" || content != "checking" || len(calls) != 1 || calls[0].Function.Name != "get_weather" {
+			t.Errorf("%d chunks: content %q thinking %q calls %+v", len(chunks), content, thinking, calls)
+		}
+	}
+}
+
+func TestNemoChonkParserStructuredOutput(t *testing.T) {
+	structured := func(p Parser) {
+		p.(interface {
+			StructuredOutputFrames(string) *model.StructuredOutputFrames
+		}).StructuredOutputFrames("")
+	}
+	for _, body := range []string{`{"text":"[THINK]"}`, `{"text":"[TOOL_CALLS]x[ARGS]{}"}`, `{"text":"a [/THINK] b"}`} {
+		for _, chunks := range [][]string{
+			{"[THINK]reason[/THINK]" + body},
+			strings.Split("[THINK]reason[/THINK]"+body, ""),
+			{body},
+		} {
+			content, thinking, calls := nemoChonkParse(t, chunks, structured)
+			wantThinking := ""
+			if len(chunks) > 1 || strings.HasPrefix(chunks[0], "[THINK]") {
+				wantThinking = "reason"
+			}
+			if content != body || thinking != wantThinking || len(calls) != 0 {
+				t.Errorf("%q in %d chunks: content %q thinking %q calls %+v", body, len(chunks), content, thinking, calls)
+			}
+		}
 	}
 }

@@ -1,6 +1,7 @@
 package renderers
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/api"
@@ -109,5 +110,28 @@ func TestNemoChonkRendererEffort(t *testing.T) {
 	}
 	if _, err := r.Render([]api.Message{{Role: "user", Content: "Hi", Images: []api.ImageData{{1}}}}, nil, nil); err == nil {
 		t.Error("image rendered")
+	}
+}
+
+func TestNemoChonkRendererResolvedEffort(t *testing.T) {
+	r := &NemoChonkRenderer{}
+	for _, c := range []struct {
+		think *api.ThinkValue
+		want  string
+	}{
+		{nil, "high"},
+		{&api.ThinkValue{Value: false}, "low"},
+		{&api.ThinkValue{Value: true}, "high"},
+		{&api.ThinkValue{Value: "low"}, "low"},
+		{&api.ThinkValue{Value: "max"}, "max"},
+		{&api.ThinkValue{Value: "medium"}, "high"},
+	} {
+		got, err := r.Render([]api.Message{{Role: "user", Content: "Hi"}}, nil, ResolveThinking(c.think, r.Thinking()))
+		if err != nil {
+			t.Fatalf("think %v: %v", c.think, err)
+		}
+		if want := `[MODEL_SETTINGS]{"reasoning_effort": "` + c.want + `"}[/MODEL_SETTINGS]`; !strings.Contains(got, want) {
+			t.Errorf("think %v rendered %q, want %s", c.think, got, want)
+		}
 	}
 }

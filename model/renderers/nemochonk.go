@@ -17,8 +17,9 @@ type NemoChonkRenderer struct{}
 func (*NemoChonkRenderer) LeadingBOS() string { return "<s>" }
 
 // The model always reasons; its effort is low, high (the default) or max.
+// "low" comes first so a request that turns thinking off gets the least.
 func (*NemoChonkRenderer) Thinking() *model.Thinking {
-	return &model.Thinking{Values: []any{true, "low", "high", "max"}, Default: "high"}
+	return &model.Thinking{Values: []any{"low", true, "high", "max"}, Default: "high"}
 }
 
 func nemoChonkEffort(think *api.ThinkValue) (string, error) {
