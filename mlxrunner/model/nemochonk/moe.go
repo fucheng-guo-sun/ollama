@@ -54,6 +54,17 @@ func (m *shortcutMoE) route(x *mlx.Array, cfg *Config) (indices, weights *mlx.Ar
 // sortedExpertRows is the row count from which the expert gathers sort.
 var sortedExpertRows int32 = 64
 
+// sortableBank reports whether MLX's sorted quantized gather is safe for a
+// bank: on banks 32 wide it returns NaN, so those keep the unsorted path.
+func sortableBank(e *expertBank) bool {
+	if e.Scales == nil {
+		return true
+	}
+	dims := e.Weight.Dims()
+	in := dims[2] * 32 / e.Bits
+	return min(dims[1], in) >= 64
+}
+
 func (m *shortcutMoE) Forward(routedIn, sharedIn *mlx.Array, cfg *Config) *mlx.Array {
 	dims := routedIn.Dims()
 	B, L := int32(dims[0]), int32(dims[1])
@@ -68,7 +79,7 @@ func (m *shortcutMoE) Forward(routedIn, sharedIn *mlx.Array, cfg *Config) *mlx.A
 	idxFlat := mlx.Reshape(indices, B*L, topK)
 	// Sorting the token-expert pairs by expert lets the gathers read each
 	// expert once, which pays off for prefill.
-	sorted := B*L >= sortedExpertRows
+	sorted := B*L >= sortedExpertRows && sortableBank(m.W1) && sortableBank(m.W2)
 	var invOrder *mlx.Array
 	if sorted {
 		all := mlx.Flatten(idxFlat)

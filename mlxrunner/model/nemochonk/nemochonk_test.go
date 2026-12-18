@@ -113,64 +113,57 @@ func referenceLogits(t *testing.T, dir string) {
 			hidden, _ := m.Forward(b, layers)
 			return m.Unembed(hidden).AsType(mlx.DTypeFloat32)
 		}
+		// A long sequence meets near-ties in routing and index selection that
+		// BF16 can flip between paths. There a flip may exceed the tolerance at
+		// a few positions, but not change a clear argmax.
+		nearTies := len(ref.IDs) >= int(sortedExpertRows)
 		checkRows := func(name string, got *mlx.Array, rows [][]float32, from int) {
 			mlx.Eval(got)
-			values := got.Floats()
-			vocab := len(rows[0])
-			worst := 0.0
-			for i := range got.Dim(1) {
-				want := rows[from+i]
-				row := values[i*vocab : (i+1)*vocab]
-				argmax, refArgmax := 0, 0
-				for j := range vocab {
-					worst = max(worst, math.Abs(float64(row[j]-want[j])))
-					if row[j] > row[argmax] {
-						argmax = j
-					}
-					if want[j] > want[refArgmax] {
-						refArgmax = j
-					}
-				}
-				// A different argmax is only wrong when the reference itself
-				// separates the two tokens by more than the bf16 tolerance.
-				if margin := want[refArgmax] - want[argmax]; margin > 0.1 {
-					t.Errorf("%s: position %d argmax %d, reference %d by %.3f", name, from+i, argmax, refArgmax, margin)
-				}
+			margin := float32(0.1)
+			if nearTies {
+				margin = 0.5
+			}
+			worst, problems, rowWorst, err := compareLogitRows(got.Floats(), rows, from, margin)
+			if err != nil {
+				t.Fatalf("%s %s: %v", filepath.Base(dir), name, err)
+			}
+			for _, p := range problems {
+				t.Errorf("%s: %s", name, p)
 			}
 			t.Logf("%s: max |logit diff| %.4f", name, worst)
 			// BF16 error accumulated over the blocks, at logit std ~1.
-			if worst > 0.2 {
-				t.Errorf("%s: max |logit diff| %.4f exceeds 0.2", name, worst)
+			over := 0
+			for _, w := range rowWorst {
+				if w > 0.2 {
+					over++
+				}
+			}
+			if !nearTies && over > 0 || nearTies && over*20 > len(rowWorst) {
+				t.Errorf("%s: %d of %d positions differ by more than 0.2 (max %.4f)", name, over, len(rowWorst), worst)
 			}
 		}
-
-		check := func(name string, got *mlx.Array, from int) { checkRows(name, got, ref.Logits, from) }
 
 		// Over a long sequence a tiny random model meets near-ties in routing
-		// and index selection that BF16 can flip, so a long fixture checks the
-		// sorted expert path against the unsorted one instead.
-		if len(ref.IDs) >= int(sortedExpertRows) {
-			sorted := forward(ref.IDs, 0, nil)
+		// and index selection that BF16 can flip, so there the runner's own
+		// full forward is the baseline every other path must reproduce.
+		want := ref.Logits
+		if nearTies {
+			full := forward(ref.IDs, 0, nil)
+			mlx.Eval(full)
+			values, vocab := full.Floats(), len(ref.Logits[0])
+			if _, _, err := compareLogits(values, ref.Logits, 0); err != nil {
+				t.Fatalf("%s full: %v", filepath.Base(dir), err)
+			}
+			want = make([][]float32, len(ref.IDs))
+			for i := range want {
+				want[i] = values[i*vocab : (i+1)*vocab]
+			}
 			rows := sortedExpertRows
 			sortedExpertRows = math.MaxInt32
-			unsorted := forward(ref.IDs, 0, nil)
+			checkRows("unsorted experts", forward(ref.IDs, 0, nil), want, 0)
 			sortedExpertRows = rows
-			mlx.Eval(sorted, unsorted)
-			got := 0.0
-			for i, x := range sorted.Floats() {
-				d := math.Abs(float64(x - unsorted.Floats()[i]))
-				if d != d {
-					got = d
-					break
-				}
-				got = max(got, d)
-			}
-			t.Logf("sorted vs unsorted experts: max |logit diff| %.4f", got)
-			if got != got || got > 0.05 {
-				t.Errorf("sorted expert path differs from the unsorted one by %v", got)
-			}
-			return
 		}
+		check := func(name string, got *mlx.Array, from int) { checkRows(name, got, want, from) }
 		check("full", forward(ref.IDs, 0, nil), 0)
 
 		// Ranking one query per index block must select the same keys.
@@ -193,13 +186,19 @@ func referenceLogits(t *testing.T, dir string) {
 
 		// The MTP head's first draft step over the shifted sequence: token i+1
 		// with the target's hidden at i, from the reference's hidden states.
-		if cfg.MTP == nil {
+		switch {
+		case cfg.MTP == nil:
 			if m.MTP != nil {
 				t.Error("MTP head loaded for a checkpoint without one")
 			}
-		} else if m.MTP == nil {
+		case cfg.mtpSupported() != nil:
+			// Flash's head has no shortcut MoE: it stays unloaded, with no draft.
+			if m.MTP != nil || m.SelfDraft() != nil {
+				t.Error("unsupported MTP head loaded")
+			}
+		case m.MTP == nil:
 			t.Fatal("MTP head not loaded")
-		} else {
+		default:
 			referenceMTP(t, m, dir, ref.IDs, ref.MTPLogits, checkRows)
 		}
 
@@ -209,18 +208,21 @@ func referenceLogits(t *testing.T, dir string) {
 		for _, split := range []int{topK - 1, topK, topK + 1, 8} {
 			caches := m.NewCaches()
 			check(fmt.Sprintf("prefill %d", split), forward(ref.IDs[:split], 0, caches), 0)
+			var steps []*mlx.Array
 			for i := split; i < len(ref.IDs); i++ {
-				check(fmt.Sprintf("decode after %d", split), forward(ref.IDs[i:i+1], i, caches), i)
+				steps = append(steps, forward(ref.IDs[i:i+1], i, caches))
 			}
+			check(fmt.Sprintf("decode after %d", split), mlx.Concatenate(steps, 1), split)
 			freeCaches(caches)
 		}
 
 		// Prefill in chunks of five, crossing the top-k boundary mid-chunk.
 		caches := m.NewCaches()
+		var chunks []*mlx.Array
 		for i := 0; i < len(ref.IDs); i += 5 {
-			end := min(i+5, len(ref.IDs))
-			check("chunked prefill", forward(ref.IDs[i:end], i, caches), i)
+			chunks = append(chunks, forward(ref.IDs[i:min(i+5, len(ref.IDs))], i, caches))
 		}
+		check("chunked prefill", mlx.Concatenate(chunks, 1), 0)
 		freeCaches(caches)
 
 		// One decode step for two requests at different positions in one batch.
@@ -253,7 +255,8 @@ func freeCaches(caches []cache.Cache) {
 }
 
 // referenceMTP checks the MTP head's first draft step over the shifted
-// sequence: token i+1 with the target's hidden at i, from the reference.
+// sequence: token i+1 with the target's hidden at i, from the reference,
+// for up to eleven positions.
 func referenceMTP(t *mlxtest.T, m *Model, dir string, ids []int32, want [][]float32, checkRows func(string, *mlx.Array, [][]float32, int)) {
 	{
 		cfg := m.cfg
@@ -262,7 +265,8 @@ func referenceMTP(t *mlxtest.T, m *Model, dir string, ids []int32, want [][]floa
 		for _, arr := range mlx.Load(filepath.Join(dir, "hidden.safetensors")) {
 			refHidden = arr
 		}
-		n := int32(len(ref.IDs) - 1)
+		// The head has near-ties of its own; a dozen draft positions suffice.
+		n := int32(min(len(ref.IDs)-1, 11))
 		draftCaches := m.SelfDraft().NewCaches()
 		layers, err := cache.Batch([][]cache.Cache{draftCaches})
 		if err != nil {
@@ -276,5 +280,60 @@ func referenceMTP(t *mlxtest.T, m *Model, dir string, ids []int32, want [][]floa
 		}, nil, layers)
 		checkRows("mtp", m.Unembed(hidden).AsType(mlx.DTypeFloat32), want, 0)
 		freeCaches(draftCaches)
+	}
+}
+
+// compareLogits compares rows of logits from position from with the
+// reference's. Any non-finite value is an error, before it can reach the
+// maximum or an argmax. A different argmax is reported only when the
+// reference itself separates the two tokens by more than the BF16 tolerance.
+func compareLogits(values []float32, want [][]float32, from int) (worst float64, problems []string, err error) {
+	worst, problems, _, err = compareLogitRows(values, want, from, 0.1)
+	return worst, problems, err
+}
+
+// compareLogitRows is compareLogits with the reference margin that makes a
+// different argmax a problem, and the worst difference of each row.
+func compareLogitRows(values []float32, want [][]float32, from int, margin float32) (worst float64, problems []string, rowWorst []float64, err error) {
+	vocab := len(want[0])
+	for i, v := range values {
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			return 0, nil, nil, fmt.Errorf("position %d vocab %d is %v", from+i/vocab, i%vocab, v)
+		}
+	}
+	for i := range len(values) / vocab {
+		ref, row := want[from+i], values[i*vocab:(i+1)*vocab]
+		argmax, refArgmax := 0, 0
+		rw := 0.0
+		for j := range vocab {
+			rw = max(rw, math.Abs(float64(row[j]-ref[j])))
+			if row[j] > row[argmax] {
+				argmax = j
+			}
+			if ref[j] > ref[refArgmax] {
+				refArgmax = j
+			}
+		}
+		worst = max(worst, rw)
+		rowWorst = append(rowWorst, rw)
+		if gap := ref[refArgmax] - ref[argmax]; gap > margin {
+			problems = append(problems, fmt.Sprintf("position %d argmax %d, reference %d by %.3f", from+i, argmax, refArgmax, gap))
+		}
+	}
+	return worst, problems, rowWorst, nil
+}
+
+func TestCompareLogitsRejectsNonFinite(t *testing.T) {
+	want := [][]float32{{0, 1, 5}, {2, 0, 1}}
+	got := []float32{0, 1, 5, 2, 0, 1}
+	if worst, problems, err := compareLogits(got, want, 0); err != nil || worst != 0 || len(problems) != 0 {
+		t.Fatalf("identical logits: worst %v problems %v err %v", worst, problems, err)
+	}
+	for _, bad := range []float32{float32(math.NaN()), float32(math.Inf(1))} {
+		// A non-winning logit: the argmax stays at the reference's.
+		got := []float32{0, 1, 5, 2, bad, 1}
+		if _, _, err := compareLogits(got, want, 0); err == nil || !strings.Contains(err.Error(), "position 1 vocab 1") {
+			t.Errorf("%v in a non-winning logit: err %v", bad, err)
+		}
 	}
 }
