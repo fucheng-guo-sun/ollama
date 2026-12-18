@@ -2,6 +2,7 @@ package parsers
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"unicode"
 
@@ -19,6 +20,9 @@ type NemoChonkParser struct {
 	callIndex  int
 	toolName   string
 	structured bool
+	// afterThink drops whitespace between [/THINK] and the answer, however
+	// the stream splits it.
+	afterThink bool
 }
 
 type nemoChonkState int
@@ -74,6 +78,13 @@ func (p *NemoChonkParser) Add(s string, done bool) (string, string, []api.ToolCa
 			p.buffer = ""
 
 		case nemoChonkContent:
+			if p.afterThink {
+				p.buffer = strings.TrimLeftFunc(p.buffer, unicode.IsSpace)
+				if p.buffer == "" {
+					continue
+				}
+				p.afterThink = false
+			}
 			if p.structured {
 				// Only a reasoning block may precede the JSON answer.
 				trimmed := strings.TrimLeftFunc(p.buffer, unicode.IsSpace)
@@ -117,8 +128,9 @@ func (p *NemoChonkParser) Add(s string, done bool) (string, string, []api.ToolCa
 		case nemoChonkThinking:
 			if end := strings.Index(p.buffer, ministralThinkEndTag); end >= 0 {
 				thinking.WriteString(p.buffer[:end])
-				p.buffer = strings.TrimLeftFunc(p.buffer[end+len(ministralThinkEndTag):], unicode.IsSpace)
+				p.buffer = p.buffer[end+len(ministralThinkEndTag):]
 				p.state = nemoChonkContent
+				p.afterThink = true
 				continue
 			}
 			keep := overlap(p.buffer, ministralThinkEndTag)
@@ -132,7 +144,7 @@ func (p *NemoChonkParser) Add(s string, done bool) (string, string, []api.ToolCa
 		case nemoChonkToolName:
 			end := strings.Index(p.buffer, ministralArgsTag)
 			if end < 0 {
-				return content.String(), thinking.String(), p.number(calls), nil
+				return content.String(), thinking.String(), p.number(calls), p.unfinished(done)
 			}
 			p.toolName = p.buffer[:end]
 			p.buffer = p.buffer[end+len(ministralArgsTag):]
@@ -141,7 +153,7 @@ func (p *NemoChonkParser) Add(s string, done bool) (string, string, []api.ToolCa
 		case nemoChonkToolArgs:
 			end := findJSONEnd(p.buffer)
 			if end < 0 {
-				return content.String(), thinking.String(), p.number(calls), nil
+				return content.String(), thinking.String(), p.number(calls), p.unfinished(done)
 			}
 			tool, err := toolByName(p.tools, p.toolName)
 			if err != nil {
@@ -156,7 +168,15 @@ func (p *NemoChonkParser) Add(s string, done bool) (string, string, []api.ToolCa
 			p.state = nemoChonkContent
 		}
 	}
-	return content.String(), thinking.String(), p.number(calls), nil
+	return content.String(), thinking.String(), p.number(calls), p.unfinished(done)
+}
+
+// unfinished reports a tool call the stream ended inside.
+func (p *NemoChonkParser) unfinished(done bool) error {
+	if done && (p.state == nemoChonkToolName || p.state == nemoChonkToolArgs) {
+		return errors.New("nemochonk: the response ended inside a tool call")
+	}
+	return nil
 }
 
 // number assigns each call its index in the response.

@@ -2,11 +2,10 @@ package parsers
 
 import (
 	"strings"
-
-	"github.com/ollama/ollama/types/model"
 	"testing"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/types/model"
 )
 
 func TestNemoChonkParser(t *testing.T) {
@@ -110,6 +109,30 @@ func TestNemoChonkParserStructuredOutput(t *testing.T) {
 			if content != body || thinking != wantThinking || len(calls) != 0 {
 				t.Errorf("%q in %d chunks: content %q thinking %q calls %+v", body, len(chunks), content, thinking, calls)
 			}
+		}
+	}
+}
+
+func TestNemoChonkParserWhitespaceAfterReasoning(t *testing.T) {
+	for _, c := range []struct{ out, content string }{
+		{"[THINK]plan[/THINK]\n\n  answer", "answer"},
+		{"[THINK]plan[/THINK]\n\n- a\n  - b\n\n    code", "- a\n  - b\n\n    code"},
+	} {
+		for i := range len(c.out) + 1 {
+			content, thinking, _ := nemoChonkParse(t, []string{c.out[:i], c.out[i:]}, nil)
+			if content != c.content || thinking != "plan" {
+				t.Errorf("split at %d: content %q thinking %q", i, content, thinking)
+			}
+		}
+	}
+}
+
+func TestNemoChonkParserTruncatedToolCall(t *testing.T) {
+	for _, out := range []string{"[TOOL_CALLS]get_weather", `[TOOL_CALLS]get_weather[ARGS]{"city": "Par`} {
+		p := ParserForName("nemochonk")
+		p.Init([]api.Tool{{Function: api.ToolFunction{Name: "get_weather"}}}, nil, nil)
+		if _, _, calls, err := p.Add(out, true); err == nil || len(calls) != 0 {
+			t.Errorf("%q: calls %v err %v", out, calls, err)
 		}
 	}
 }
