@@ -48,7 +48,8 @@ func (*NemoChonkRenderer) Render(messages []api.Message, tools []api.Tool, think
 	if err != nil {
 		return "", err
 	}
-	// The tool list and the settings go before the first user turn.
+	// The tool list and the settings go before the first user turn, and a
+	// conversation without one has neither.
 	header := `[MODEL_SETTINGS]{"reasoning_effort": "` + effort + `"}[/MODEL_SETTINGS]`
 	if len(tools) > 0 {
 		encoded, err := nemoChonkTools(tools)
@@ -155,7 +156,6 @@ func (*NemoChonkRenderer) Render(messages []api.Message, tools []api.Tool, think
 		}
 		i = j
 	}
-	b.WriteString(header)
 	return b.String(), nil
 }
 

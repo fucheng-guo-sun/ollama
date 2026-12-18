@@ -50,7 +50,7 @@ func TestNemoChonkV15Prompts(t *testing.T) {
 		if tekken == "" {
 			t.Fatal("VERIFY_MISTRAL_COMMON needs NEMOCHONK_TEKKEN_JSON")
 		}
-		verifyNemoChonkV15Cases(t, cases, tekken)
+		verifyNemoChonkV15Cases(t, data, cases, tekken)
 	}
 	var tok *tokenizer.Tokenizer
 	if tekken != "" {
@@ -90,15 +90,13 @@ func TestNemoChonkV15Prompts(t *testing.T) {
 	}
 }
 
-// verifyNemoChonkV15Cases re-encodes the saved cases with mistral_common.
-func verifyNemoChonkV15Cases(t *testing.T, cases []nemoChonkV15Case, tekken string) {
+// verifyNemoChonkV15Cases re-encodes the saved cases with mistral_common. It
+// reads the saved bytes, since a round trip through Go would lose argument
+// spellings such as 48.0 and 19-digit integers.
+func verifyNemoChonkV15Cases(t *testing.T, data []byte, cases []nemoChonkV15Case, tekken string) {
 	t.Helper()
-	in, err := json.Marshal(cases)
-	if err != nil {
-		t.Fatal(err)
-	}
 	cmd := exec.Command("python3", "-I", "-c", nemoChonkV15Script, tekken)
-	cmd.Stdin = bytes.NewReader(in)
+	cmd.Stdin = bytes.NewReader(data)
 	cmd.Stderr = os.Stderr
 	out, err := cmd.Output()
 	if err != nil {
