@@ -2,11 +2,13 @@ package nemochonk
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -341,13 +343,12 @@ func TestCompareLogitsRejectsNonFinite(t *testing.T) {
 // matchesReferenceWithNearTies checks a long sequence's logits against the
 // reference where BF16 near-ties in routing and index selection flip some
 // positions and the flips then propagate. All logits must be finite, the
-// first positions must match closely, no winner may differ where the
-// reference separates its top two by more than 0.5, and at least 80% of
+// first positions must match closely, every winner must be within 0.5 of the
+// reference's winner by the reference's own logits, and at least 80% of
 // winners must agree.
 func matchesReferenceWithNearTies(values []float32, want [][]float32) error {
 	const prefix = 8
-	vocab := len(want[0])
-	_, _, rowWorst, err := compareLogitRows(values, want, 0, 0)
+	_, problems, rowWorst, err := compareLogitRows(values, want, 0, 0.5)
 	if err != nil {
 		return err
 	}
@@ -356,24 +357,13 @@ func matchesReferenceWithNearTies(values []float32, want [][]float32) error {
 			return fmt.Errorf("position %d differs by %.4f", i, w)
 		}
 	}
-	agree := 0
+	if len(problems) > 0 {
+		return errors.New(problems[0])
+	}
+	vocab, agree := len(want[0]), 0
 	for i := range len(values) / vocab {
-		row, ref := values[i*vocab:(i+1)*vocab], want[i]
-		argmax, top, second := 0, 0, -1
-		for j := range vocab {
-			if row[j] > row[argmax] {
-				argmax = j
-			}
-			if ref[j] > ref[top] {
-				top, second = j, top
-			} else if j != top && (second < 0 || ref[j] > ref[second]) {
-				second = j
-			}
-		}
-		if argmax == top {
+		if argmax(values[i*vocab:(i+1)*vocab]) == argmax(want[i]) {
 			agree++
-		} else if ref[top]-ref[second] > 0.5 {
-			return fmt.Errorf("position %d argmax %d, reference %d clearly by %.3f", i, argmax, top, ref[top]-ref[second])
 		}
 	}
 	if rows := len(values) / vocab; agree*5 < rows*4 {
@@ -382,21 +372,48 @@ func matchesReferenceWithNearTies(values []float32, want [][]float32) error {
 	return nil
 }
 
+func argmax(row []float32) int {
+	best := 0
+	for j := range row {
+		if row[j] > row[best] {
+			best = j
+		}
+	}
+	return best
+}
+
 func TestMatchesReferenceWithNearTies(t *testing.T) {
+	// The reference's top two are a near-tie; the third token is far behind.
 	want := make([][]float32, 64)
-	same := make([]float32, 0, 128)
-	reversed := make([]float32, 0, 128)
 	for i := range want {
-		want[i] = []float32{1, 0}
-		same = append(same, 1, 0)
-		reversed = append(reversed, 0, 1)
+		want[i] = []float32{1, 0.99, -100}
 	}
-	if err := matchesReferenceWithNearTies(same, want); err != nil {
-		t.Errorf("identical logits: %v", err)
+	// pick returns logits that choose token tok at positions from..63.
+	pick := func(from, tok int) []float32 {
+		values := make([]float32, 0, 3*len(want))
+		for i := range want {
+			row := slices.Clone(want[i])
+			if i >= from {
+				row[tok] = 2
+			}
+			values = append(values, row...)
+		}
+		return values
 	}
-	// Every winner clearly reversed must fail even when no path disagrees
-	// with another.
-	if err := matchesReferenceWithNearTies(reversed, want); err == nil {
-		t.Error("reversed winners passed")
+	for _, c := range []struct {
+		name   string
+		values []float32
+		ok     bool
+	}{
+		{"identical", pick(64, 0), true},
+		{"runner-up in a near-tie", pick(52, 1), true},
+		{"distant third token", pick(52, 2), false},
+		{"too few winners agree", pick(51, 1), false},
+		{"early position differs", pick(7, 0), false},
+		{"non-finite logit", func() []float32 { v := pick(64, 0); v[100] = float32(math.NaN()); return v }(), false},
+	} {
+		if err := matchesReferenceWithNearTies(c.values, want); (err == nil) != c.ok {
+			t.Errorf("%s: err %v, want ok %v", c.name, err, c.ok)
+		}
 	}
 }
