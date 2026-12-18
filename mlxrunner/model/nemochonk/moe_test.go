@@ -3,6 +3,7 @@ package nemochonk
 import (
 	"fmt"
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/ollama/ollama/mlx"
@@ -55,7 +56,10 @@ func gatherBoth(bank *expertBank, rows, in, experts int) (unsorted, sorted []flo
 func TestSortedExpertGather(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		const experts = 8
-		for _, dims := range [][2]int{{32, 64}, {64, 32}, {64, 64}, {128, 256}, {768, 4096}, {4096, 768}, {1536, 7168}, {7168, 1536}} {
+		misaligned := [][2]int{{32, 64}, {64, 32}, {64, 96}, {96, 64}, {768, 800}, {800, 768}}
+		aligned := [][2]int{{64, 64}, {128, 256}, {192, 256}}
+		nemoChonk := [][2]int{{768, 4096}, {4096, 768}, {1536, 7168}, {7168, 1536}}
+		for _, dims := range slices.Concat(misaligned, aligned, nemoChonk) {
 			in, out := dims[0], dims[1]
 			bank := syntheticBank(experts, in, out, uint32(in*31+out))
 			for _, rows := range []int{63, 64, 65} {
@@ -73,7 +77,10 @@ func TestSortedExpertGather(t *testing.T) {
 				}
 				label := fmt.Sprintf("%dx%d rows %d", in, out, rows)
 				t.Logf("%s: sortable %v, max diff %.2f BF16 ulps, non-finite %d", label, sortableBank(bank), worstULPs, bad)
-				if sortableBank(bank) && (bad > 0 || worstULPs > 2) {
+				if !sortableBank(bank) {
+					continue
+				}
+				if bad > 0 || worstULPs > 2 {
 					t.Errorf("%s: sorted gather differs by %.2f BF16 ulps, %d non-finite", label, worstULPs, bad)
 				}
 			}

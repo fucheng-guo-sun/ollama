@@ -55,14 +55,15 @@ func (m *shortcutMoE) route(x *mlx.Array, cfg *Config) (indices, weights *mlx.Ar
 var sortedExpertRows int32 = 64
 
 // sortableBank reports whether MLX's sorted quantized gather is safe for a
-// bank: on banks 32 wide it returns NaN, so those keep the unsorted path.
+// bank. It returns NaN unless both widths are multiples of 64, so other
+// banks keep the unsorted path.
 func sortableBank(e *expertBank) bool {
 	if e.Scales == nil {
 		return true
 	}
 	dims := e.Weight.Dims()
 	in := dims[2] * 32 / e.Bits
-	return min(dims[1], in) >= 64
+	return dims[1]%64 == 0 && in%64 == 0
 }
 
 func (m *shortcutMoE) Forward(routedIn, sharedIn *mlx.Array, cfg *Config) *mlx.Array {
