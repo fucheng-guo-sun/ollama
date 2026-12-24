@@ -34,8 +34,8 @@ func convState(rng *rand.Rand, taps, width int) *mlx.Array {
 
 // The fused output projection and convolution matches the short matmul plus
 // the short convolution bit for bit in its product, result and next state:
-// BF16 weights added to a residual, and 8-bit weights at a block boundary,
-// which has none.
+// BF16 weights added to a residual, and 8-bit weights with one and at a block
+// boundary, which has none.
 func TestProjectConvMatchesSeparate(t *testing.T) {
 	withMLXThread(t, func(t *mlxtest.T) {
 		requireMetal(t)
@@ -61,6 +61,10 @@ func TestProjectConvMatchesSeparate(t *testing.T) {
 		stock = shortMatmulQ8(x, q8.Weight, q8.Scales, q8.Biases)
 		want, wantNext = shortConvolution(state, stock.Reshape(1, 3, columns), conv, nil, 0, scale)
 		checkExact(t, "8-bit", []*mlx.Array{out, product, next}, []*mlx.Array{want, stock, wantNext})
+
+		out, product, next = projectConv(x, q8.Weight, q8.Scales, q8.Biases, state, conv, residual, scale, mlx.DTypeFloat32)
+		want, wantNext = shortConvolutionAdd(state, stock.Reshape(1, 3, columns), conv, residual, scale, mlx.DTypeFloat32)
+		checkExact(t, "8-bit residual", []*mlx.Array{out, product, next}, []*mlx.Array{want, stock, wantNext})
 
 		if out, _, _ := projectConv(input(9), weight, nil, nil, state, conv, nil, scale, mlx.DTypeBFloat16); out != nil {
 			t.Fatal("the fused launch ran for nine tokens")

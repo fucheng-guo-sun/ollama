@@ -226,8 +226,8 @@ func relativePrefillTileShapes(check func(queries, keys, window int)) {
 // rows) equals the core reading that table, at Inkling shapes and tails.
 func TestRelativeProfileInlineBiasExact(t *testing.T) {
 	withMLXThread(t, func(t *mlxtest.T) {
-		if !mlx.MetalIsAvailable() || !mlx.HasMetalTensorOps() {
-			t.Skip("only the tensor prefill core reads the profile")
+		if !mlx.MetalIsAvailable() {
+			t.Skip("requires Metal")
 		}
 		const heads, kvHeads, width, relDim, distances = miniHeads, inkling2KVHeads, 128, 16, 1024
 		const tokens, stride = 100, heads * (2*width + relDim + 1)
@@ -251,6 +251,9 @@ func TestRelativeProfileInlineBiasExact(t *testing.T) {
 			got[3] = relativeTableFromProfile(got[3], projection)
 			checkPrologueOutputs(t, "profile", got, want)
 		})
+		if !mlx.HasMetalTensorOps() {
+			return // only the tensor prefill core reads the profile
+		}
 		const scale = 0.08838834624319813
 		projectionT := transposedPositionProjection(projection)
 		check := func(queries, keys, window int) {
