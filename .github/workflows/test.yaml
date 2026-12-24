@@ -114,7 +114,8 @@ jobs:
             superbuild_args: '-DOLLAMA_LLAMA_BACKENDS=cuda_v13 -DCMAKE_CUDA_ARCHITECTURES=87'
             expected_payload: lib/ollama/cuda_v13/libggml-cuda.so
           - preset: ROCm
-            container: rocm/dev-ubuntu-22.04:7.2.1
+            # The complete image includes rocm-libs, which takes minutes to unpack with apt.
+            container: rocm/dev-ubuntu-22.04:7.2.1-complete
             extra-packages: rocm-libs
             superbuild_target: ollama-llama-server-rocm_v7_2
             superbuild_dir: build/local-superbuild-rocm_v7_2
