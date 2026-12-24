@@ -1894,13 +1894,6 @@ func TestResumeFromPartialFile(t *testing.T) {
 	}
 }
 
-type stalledBody struct{ ctx context.Context }
-
-func (b stalledBody) Read([]byte) (int, error) {
-	<-b.ctx.Done()
-	return 0, context.Cause(b.ctx)
-}
-
 // Use fake time for the watchdog and retry backoff, keeping the production
 // stall timeout and the full retry budget.
 func TestDownloadStallGivesUp(t *testing.T) {
@@ -1912,14 +1905,18 @@ func TestDownloadStallGivesUp(t *testing.T) {
 		client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			// Each attempt resolves the URL, then fetches the body. Stall only the latter.
 			gets++
-			var body io.Reader = bytes.NewReader(data)
+			body := io.NopCloser(bytes.NewReader(data))
 			if gets%2 == 0 {
-				body = stalledBody{r.Context()}
+				reader, writer := io.Pipe()
+				context.AfterFunc(r.Context(), func() {
+					writer.CloseWithError(context.Cause(r.Context()))
+				})
+				body = reader
 			}
 			return &http.Response{
 				StatusCode:    http.StatusOK,
 				ContentLength: blob.Size,
-				Body:          io.NopCloser(body),
+				Body:          body,
 			}, nil
 		})}
 
