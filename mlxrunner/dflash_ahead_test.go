@@ -197,12 +197,11 @@ func TestDFlashAheadMatchesDraftingAfter(t *testing.T) {
 				hidden := &aheadHiddenDraft{aheadTestDraft: after.spec.draft.(aheadTestDraft)}
 				after.spec.draft, after.spec.confidenceCut = hidden, cut
 
-				for _, tc := range []struct {
-					prompt string
-					count  int
-				}{{"abcdefghi", 3}, {"cbacbacba", 12}, {"abcdefghi", 40}} {
-					if got, want := runAheadRequest(t, ahead, tc.prompt, tc.count, temperature), runAheadRequest(t, after, tc.prompt, tc.count, temperature); got != want {
-						t.Errorf("prompt %q budget %d: drafted ahead %q, drafted after %q", tc.prompt, tc.count, got, want)
+				for _, prompt := range []string{"abcdefghi", "cbacbacba"} {
+					for _, count := range []int{3, 12, 40} {
+						if got, want := runAheadRequest(t, ahead, prompt, count, temperature), runAheadRequest(t, after, prompt, count, temperature); got != want {
+							t.Errorf("prompt %q budget %d: drafted ahead %q, drafted after %q", prompt, count, got, want)
+						}
 					}
 				}
 				if counter.drafted == 0 || counter.adoptions != counter.drafted {
@@ -212,10 +211,6 @@ func TestDFlashAheadMatchesDraftingAfter(t *testing.T) {
 					t.Fatal("no round drafted after its verification from every verified row")
 				}
 
-				// One configuration checks for leaks: each repeat is 40 tokens.
-				if !cut || temperature == 0 {
-					return
-				}
 				// The first repeats settle the prefix cache's entries.
 				runAheadRequest(t, ahead, "abcdefghi", 40, temperature)
 				runAheadRequest(t, ahead, "abcdefghi", 40, temperature)

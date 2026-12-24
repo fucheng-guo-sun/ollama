@@ -989,10 +989,12 @@ func TestCreateRequestDraftFileGlob(t *testing.T) {
 }
 
 func TestCreateRequestFileGlobNoMatchUsesModelName(t *testing.T) {
+	ref := "model-*.gguf"
 	if runtime.GOOS == "windows" {
-		t.Skip("Windows reports the pattern as an invalid file name")
+		// A character class is still a glob, but is also a valid literal
+		// filename when the unmatched path reaches os.Stat.
+		ref = "model-[ab].gguf"
 	}
-	const ref = "model-*.gguf"
 	modelfile, err := ParseFile(strings.NewReader("FROM " + ref + "\n"))
 	if err != nil {
 		t.Fatal(err)

@@ -103,12 +103,7 @@ func TestNVFP4ActivationMatchesEagerAcrossShapes(t *testing.T) {
 			}
 		}
 		random := rand.New(rand.NewPCG(41, 723))
-		// Compare values on one row, and on routed rows with a partial group,
-		// which M3 and later run with a whole block in each thread.
-		for _, tc := range [][4]int{
-			{1, 1, 528, Nvfp4MaxProduct},
-			{43, 3, 528, Nvfp4MaxProduct},
-		} {
+		for _, tc := range [][4]int{{1, 1, 2304, 1536}, {8, 8, 1152, 1536}, {67, 1, 2304, 1536}, {13, 8, 1152, 1536}, {2, 1, 16, Nvfp4MaxProduct}, {3, 2, 528, Nvfp4MaxProduct}, {1, 2, 4096, 1536}, {160, 1, 2304, 1536}, {17, 8, 1152, 1536}} {
 			Scoped(func() {
 				rows, routes, width, maxProduct := tc[0], tc[1], tc[2], tc[3]
 				data := make([]float32, rows*routes*width)
@@ -138,8 +133,6 @@ func TestNVFP4ActivationMatchesEagerAcrossShapes(t *testing.T) {
 
 func TestNVFP4ActivationFallback(t *testing.T) {
 	withMLXThread(t, func(t *mlxthreadtest.T) {
-		DisableCompile()
-		defer EnableCompile()
 		// FP32 always takes the graph path, including on Metal.
 		x := Arange(-64, 64, 1, DTypeFloat32).Reshape(2, 64)
 		for _, maxProduct := range []int{1536, Nvfp4MaxProduct} {

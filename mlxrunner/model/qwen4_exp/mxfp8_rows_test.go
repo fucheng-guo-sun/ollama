@@ -67,12 +67,7 @@ func TestMXFP8RowsMatchesQuantizedMatmul(t *testing.T) {
 				}
 				x := mlx.FromValues(values, rows, c.inputs).AsType(mlx.DTypeBFloat16)
 				want := mlx.QuantizedMatmul(x, w.w, w.scales, nil, true, 32, 8, "mxfp8", nil)
-				// Every row count runs the model's tile; one runs the others too.
-				groups := [][2]int{{mxfp8RowsChannels, mxfp8RowsSimdgroups}}
-				if rows == 3 {
-					groups = append(groups, [][2]int{{1, 2}, {4, 2}, {1, 4}}...)
-				}
-				for _, g := range groups {
+				for _, g := range [][2]int{{1, 2}, {4, 2}, {1, 4}, {2, 4}} {
 					got := mxfp8Rows(x, w.w, w.scales, g[0], g[1])
 					if rows == 8 && c.outputs == 2048 {
 						if got != nil {

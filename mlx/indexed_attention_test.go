@@ -28,6 +28,72 @@ type indexedBlockAttentionCase struct {
 	causal    bool
 }
 
+// indexedBlockAttentionCases is built at test time: the gate reads the
+// process's backend, which is not resolved until MLX is loaded.
+func indexedBlockAttentionCases() []indexedBlockAttentionCase {
+	var cases []indexedBlockAttentionCase
+	add := func(name string, dtype DType, qh, kvh, headDim, keyLength, blockSize, queryLen, batch int, causal bool) {
+		cases = append(cases, indexedBlockAttentionCase{
+			name: name, dtype: dtype, heads: [2]int{qh, kvh}, headDim: headDim,
+			keyLength: keyLength, blockSize: blockSize, queryLen: queryLen,
+			batch: batch, causal: causal,
+		})
+	}
+
+	// Shapes whose repeat count keeps the M5 tensor-unit path out.
+	add("one row", DTypeBFloat16, 4, 2, 256, 4096, 4, 1, 2, false)
+	add("seven rows", DTypeBFloat16, 4, 2, 256, 4096, 4, 7, 1, false)
+	add("seventeen rows at 8K", DTypeBFloat16, 4, 2, 256, 8192, 4, 17, 1, true)
+	add("three rows batched", DTypeFloat16, 4, 2, 256, 2051, 4, 3, 2, true)
+	add("complete blocks", DTypeBFloat16, 4, 2, 32, 64, 4, 5, 2, false)
+	add("fp16 causal tails", DTypeFloat16, 4, 2, 256, 37, 16, 9, 2, true)
+
+	// Serving geometry: 16 query heads repeating 2 KV heads, budget-limited to
+	// 512 selected blocks of 4 keys. Row counts straddle the kernel gates; the
+	// 8K history puts selection past the budget. Longer histories and full
+	// prefill chunks add cost, not code paths, so they are measured on device
+	// rather than here.
+	for _, queryLen := range []int{1, 3, 7, 64, 322} {
+		add("serving 4K "+strconv.Itoa(queryLen)+" rows", DTypeBFloat16, 16, 2, 256, 4096, 4, queryLen, 1, false)
+	}
+	for _, queryLen := range []int{3, 17, 322} {
+		add("serving 8K "+strconv.Itoa(queryLen)+" rows", DTypeBFloat16, 16, 2, 256, 8192, 4, queryLen, 1, true)
+	}
+	add("serving 4K batched", DTypeBFloat16, 16, 2, 256, 4096, 4, 7, 2, true)
+	add("serving 8K batched", DTypeBFloat16, 16, 2, 256, 8192, 4, 17, 2, true)
+	add("serving fp16 causal tails", DTypeFloat16, 16, 2, 256, 8192, 4, 9, 2, true)
+
+	// The narrower head count of the sibling configuration on the same path.
+	add("narrow 8K 3 rows", DTypeBFloat16, 24, 2, 256, 8192, 4, 3, 1, true)
+	add("narrow 4K batched", DTypeBFloat16, 24, 2, 256, 4096, 4, 7, 2, true)
+	return cases
+}
+
+// indexedBlockScaledDotProductAttentionGraphChunked evaluates the graph
+// reference in query-row chunks. The unchunked graph materializes one gathered
+// K/V row per selected token and query row, which a long prefill cannot hold;
+// the per-query mask makes every row independent, so chunking leaves the
+// values unchanged.
+func indexedBlockScaledDotProductAttentionGraphChunked(q, k, v, blockIndices, queryEnds *Array, blockSize int, scale float32) *Array {
+	const chunk = 32
+	length := q.Dim(2)
+	if length <= chunk {
+		return indexedBlockScaledDotProductAttentionGraph(q, k, v, blockIndices, queryEnds, blockSize, scale)
+	}
+	var outs []*Array
+	for start := 0; start < length; start += chunk {
+		stop := min(start+chunk, length)
+		outs = append(outs, indexedBlockScaledDotProductAttentionGraph(
+			q.Slice(Slice(), Slice(), Slice(start, stop), Slice()),
+			k, v,
+			blockIndices.Slice(Slice(), Slice(start, stop), Slice()),
+			queryEnds.Slice(Slice(), Slice(start, stop)),
+			blockSize, scale,
+		))
+	}
+	return Concatenate(outs, 2)
+}
+
 // indexedBlockAttentionTolerance is one step of the output dtype at the
 // tensor peak. Metal's per-query kernel has held to the wider 5e-3 bound the
 // original test used, so it keeps that bound.
@@ -47,17 +113,13 @@ func indexedBlockAttentionTolerance(dtype DType, peak float64, cuda bool) float6
 
 func TestIndexedBlockScaledDotProductAttentionMatchesGraph(t *testing.T) {
 	skipHeavy(t)
-	for _, tc := range []indexedBlockAttentionCase{
-		{"decode past budget", DTypeBFloat16, [2]int{16, 2}, 256, 2052, 4, 1, 1, false},
-		{"batched causal", DTypeBFloat16, [2]int{16, 2}, 256, 67, 4, indexedBlockAttentionMmaMinQueryLength, 2, true},
-		{"small heads", DTypeFloat16, [2]int{4, 2}, 32, 37, 16, 3, 2, true},
-	} {
+	// The case table asks the backend for its query-length gate, so the MLX
+	// library has to be loaded, or the test skipped, before it is built.
+	mlxTestThread(t)
+	for _, tc := range indexedBlockAttentionCases() {
 		t.Run(tc.name, func(t *testing.T) {
 			withMLXThread(t, func(mt *mlxthreadtest.T) {
 				requireGPUKernel(mt)
-				if tc.dtype == DTypeFloat16 && !CUDAIsAvailable() {
-					mt.Skip("one more Metal kernel for a shape no model uses")
-				}
 				Scoped(func() {
 					runIndexedBlockAttentionParity(mt, tc)
 				})
@@ -111,10 +173,7 @@ func runIndexedBlockAttentionParity(t *mlxthreadtest.T, tc indexedBlockAttention
 	}
 
 	got32 := got.AsType(DTypeFloat32)
-	want32 := ScopedArrays(func() []*Array {
-		want := indexedBlockScaledDotProductAttentionGraph(q, k, v, blocks, queryEnds, blockSize, scale)
-		return []*Array{want.AsType(DTypeFloat32)}
-	})[0]
+	want32 := indexedBlockScaledDotProductAttentionGraphChunked(q, k, v, blocks, queryEnds, blockSize, scale).AsType(DTypeFloat32)
 	Eval(got32, want32)
 	gotValues, wantValues := got32.Floats(), want32.Floats()
 	if len(gotValues) != len(wantValues) {
@@ -276,16 +335,16 @@ func benchmarkIndexedBlockAttention(b *testing.B, rows int, run func(q, k, v, bl
 // TestIndexedBlockAttentionStridedHistory binds views that are not row
 // contiguous, as the cache and the projections hand them over, and requires
 // each kernel to read them in place, bit identical to the same values bound
-// densely. Eight query rows take the tensor-unit kernel where Metal tensor ops
-// are available, and four rows the per-query kernel there.
+// densely. Four query rows take the per-query kernel and eight the tensor-unit
+// kernel where Metal tensor ops are available.
 func TestIndexedBlockAttentionStridedHistory(t *testing.T) {
 	const (
 		queryHeads = 16
 		kvHeads    = 2
 		headDim    = 256
 		blockSize  = 4
-		keyLength  = 64
-		topK       = 16
+		keyLength  = 4096
+		topK       = 512
 		padding    = 5
 	)
 	layouts := []struct {
@@ -305,14 +364,9 @@ func TestIndexedBlockAttentionStridedHistory(t *testing.T) {
 	}
 	withMLXThread(t, func(mt *mlxthreadtest.T) {
 		requireGPUKernel(mt)
-		tensorOps := MetalIsAvailable() && hasMetalTensorOps()
-		queryLens := []int{8}
-		if tensorOps {
-			queryLens = append(queryLens, 4)
-		}
-		for _, queryLen := range queryLens {
+		for _, queryLen := range []int{4, 8} {
 			kernel := indexedBlockAttentionKernelName
-			if tensorOps && queryLen >= indexedBlockAttentionMmaMinQueryLength {
+			if queryLen >= indexedBlockAttentionMmaMinQueryLength && MetalIsAvailable() && hasMetalTensorOps() {
 				kernel = indexedBlockAttentionMmaName
 			}
 			Scoped(func() {

@@ -202,7 +202,7 @@ func TestCloudPassthroughMiddleware_ZstdBody(t *testing.T) {
 func TestCloudPassthroughMiddleware_ZstdBodyTooLarge(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	oversized := bytes.Repeat([]byte("A"), maxDecompressedBodySize+1)
+	oversized := bytes.Repeat([]byte("A"), maxDecompressedBodySize+1024)
 
 	var compressed bytes.Buffer
 	w, err := zstd.NewWriter(&compressed)

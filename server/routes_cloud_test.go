@@ -1075,9 +1075,13 @@ func TestCloudPassthroughStreamsPromptly(t *testing.T) {
 	}
 
 	reader := bufio.NewReader(resp.Body)
+	start := time.Now()
 	firstLine, err := reader.ReadString('\n')
 	if err != nil {
 		t.Fatalf("failed reading first streamed line: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 400*time.Millisecond {
+		t.Fatalf("first streamed line arrived too late (%s), likely not flushing", elapsed)
 	}
 	release <- struct{}{}
 	if !strings.Contains(firstLine, `"first"`) {

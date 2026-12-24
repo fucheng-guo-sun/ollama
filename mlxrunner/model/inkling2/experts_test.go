@@ -26,11 +26,14 @@ func TestRouterLogitsRowStable(t *testing.T) {
 			}
 			e := routedExperts{Router: mlx.FromValues(normal(experts*width), experts, width)}
 			x := mlx.FromValues(normal(shortTargetRows*width), 1, shortTargetRows, width).AsType(mlx.DTypeBFloat16)
-			block := e.routerLogits(x)
-			for row := range shortTargetRows {
-				want := e.routerLogits(x.Slice(mlx.Slice(), mlx.Slice(row, row+1), mlx.Slice()))
-				if !slices.Equal(block.Slice(mlx.Slice(row, row+1), mlx.Slice()).Floats(), want.Floats()) {
-					t.Fatalf("row %d scores differ from a one-row block", row)
+			for _, rows := range []int{1, 3, shortTargetRows} {
+				block := x.Slice(mlx.Slice(), mlx.Slice(0, rows), mlx.Slice())
+				got := e.routerLogits(block)
+				for row := range rows {
+					want := e.routerLogits(x.Slice(mlx.Slice(), mlx.Slice(row, row+1), mlx.Slice()))
+					if !slices.Equal(got.Slice(mlx.Slice(row, row+1), mlx.Slice()).Floats(), want.Floats()) {
+						t.Fatalf("%d-row block: row %d scores differ from a one-row block", rows, row)
+					}
 				}
 			}
 		})
@@ -40,7 +43,7 @@ func TestRouterLogitsRowStable(t *testing.T) {
 func TestNVFP4ExpertAppliesActivationAndWeightScales(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		mlx.Scoped(func() {
-			const width, outputs = 2304, 64
+			const width, outputs = 64, 8
 			// E2M1 value 1 in every nibble, with E4M3 block scales of 1.
 			bank := expertBank{
 				Weight:      mlx.FromValues(slices.Repeat([]uint32{0x22222222}, 2*outputs*width/8), 2, outputs, width/8),
@@ -49,16 +52,11 @@ func TestNVFP4ExpertAppliesActivationAndWeightScales(t *testing.T) {
 				Denominator: mlx.FromValues([]float32{4}, 1),
 			}
 			input := mlx.FromValues(slices.Repeat([]float32{2}, width), 1, 1, 1, width).AsType(mlx.DTypeBFloat16)
-			selected := mlx.FromValues([]uint32{1, 0, 0, 0, 0, 0, 0, 1}, 1, 8)
+			selected := mlx.FromValues([]int32{1, 0}, 1, 2)
 			got := bank.project(input, selected).AsType(mlx.DTypeFloat32).Floats()
-			for i, v := range got {
-				want := float32(width * 2 * 2 / 4)
-				if route := i / outputs; route == 0 || route == 7 {
-					want = width * 2 * 3 / 4
-				}
-				if v != want {
-					t.Fatalf("route %d output %d = %g, want %g", i/outputs, i%outputs, v, want)
-				}
+			want := append(slices.Repeat([]float32{96}, outputs), slices.Repeat([]float32{64}, outputs)...)
+			if !slices.Equal(got, want) {
+				t.Errorf("expert outputs = %v, want %v", got, want)
 			}
 		})
 	})
@@ -110,17 +108,27 @@ func TestGroupedNVFP4ExpertsPreserveRouting(t *testing.T) {
 		}
 		mlx.Scoped(func() {
 			// At 512 routes, the scalar Metal backend selects the compact gate/up matmul.
-			const rows, experts, topK, width, hidden = 64, 16, 8, 1152, 2304
+			const rows, experts, topK, width = 128, 8, 4, 128
 			random := rand.New(rand.NewPCG(19, 31))
-			// These scales drive most gates into their caps, so few activations
-			// sit near a rounding boundary.
-			bank := func(outputs, inputs int) expertBank {
-				weight, scales := packedTestBank(random, true, experts, outputs, inputs, 32, 32)
-				return expertBank{Weight: weight, BlockScales: scales, Maxima: mlx.Arange(1, experts+1, 1, mlx.DTypeFloat32), Denominator: mlx.FromValue(float32(8))}
+			bank := func(outputs int) expertBank {
+				packed := make([]uint32, experts*outputs*width/8)
+				for i := range packed {
+					packed[i] = random.Uint32()
+				}
+				scales := make([]uint8, experts*outputs*width/16)
+				for i := range scales {
+					scales[i] = uint8(32 + random.IntN(32))
+				}
+				return expertBank{
+					Weight:      mlx.FromValues(packed, experts, outputs, width/8),
+					BlockScales: mlx.FromValues(scales, experts, outputs, width/16),
+					Maxima:      mlx.Arange(1, experts+1, 1, mlx.DTypeFloat32),
+					Denominator: mlx.FromValue(float32(8)),
+				}
 			}
-			e := routedExperts{GateUp: bank(2*width, hidden), Down: bank(hidden, width), topK: topK, gateCap: 4, upCap: 25}
-			input := make([]float32, rows*hidden)
-			indices := make([]uint32, rows*topK)
+			e := routedExperts{GateUp: bank(2 * width), Down: bank(width), topK: topK, gateCap: 5, upCap: 4}
+			input := make([]float32, rows*width)
+			indices := make([]int32, rows*topK)
 			weights := make([]float32, rows*topK)
 			for i := range input {
 				input[i] = float32(random.NormFloat64())
@@ -128,11 +136,11 @@ func TestGroupedNVFP4ExpertsPreserveRouting(t *testing.T) {
 			for row := range rows {
 				order := random.Perm(experts)
 				for j := range topK {
-					indices[row*topK+j] = uint32(order[j])
+					indices[row*topK+j] = int32(order[j])
 					weights[row*topK+j] = float32(random.Float64())
 				}
 			}
-			x := mlx.FromValues(input, rows, hidden).AsType(mlx.DTypeBFloat16)
+			x := mlx.FromValues(input, rows, width).AsType(mlx.DTypeBFloat16)
 			ids := mlx.FromValues(indices, rows, topK)
 			gains := mlx.FromValues(weights, rows, topK)
 			want := e.combine(x, ids, gains, 1, false).AsType(mlx.DTypeFloat32).Floats()

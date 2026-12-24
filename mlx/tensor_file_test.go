@@ -138,7 +138,7 @@ func TestTensorFileRestoresOwnedStorage(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer f.Close()
-		want := []float32{11, 22, 33, 44}
+		want := []int32{11, 22, 33, 44}
 		extent, err := appendTensorFile(f, context.Background(), FromValues(want, 2, 2))
 		if err != nil {
 			t.Fatal(err)
@@ -165,14 +165,14 @@ func TestTensorFileRestoresOwnedStorage(t *testing.T) {
 		if _, err := file.WriteAt(changed[:], extent.offset); err != nil {
 			t.Fatal(err)
 		}
-		if values := got.Floats(); !slices.Equal(values, want) {
+		if values := got.Ints(); !slices.Equal(values, want) {
 			t.Fatalf("restored tensor still aliases its file: %v, want %v", values, want)
 		}
 		Scoped(func() {
-			got.Set(got.SliceUpdate(Zeros(DTypeFloat32, 2, 1), Slice(), Slice(0, 1)))
+			got.Set(got.SliceUpdate(Zeros(DTypeInt32, 2, 1), Slice(), Slice(0, 1)))
 		})
 		Eval(got)
-		if values := got.Floats(); !slices.Equal(values, []float32{0, 22, 0, 44}) {
+		if values := got.Ints(); !slices.Equal(values, []int32{0, 22, 0, 44}) {
 			t.Fatalf("restored tensor is not independently writable: %v", values)
 		}
 		var after [4]byte
@@ -256,22 +256,11 @@ func TestTensorFileDTypes(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer f.Close()
-				w, err := f.BeginTensor(source)
+				extent, err := appendTensorFile(f, context.Background(), source)
 				if err != nil {
 					t.Fatal(err)
 				}
-				// Staging builds a GPU kernel per dtype, so stage only the one
-				// that caches use there.
-				data := bits
-				if !GPUIsAvailable() || dtype == DTypeBFloat16 {
-					if data, err = w.Stage(context.Background(), source); err != nil {
-						t.Fatal(err)
-					}
-				}
-				if err := w.Write(context.Background(), data); err != nil {
-					t.Fatal(err)
-				}
-				got, err := f.Read(context.Background(), w.Extent())
+				got, err := f.Read(context.Background(), extent)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -296,7 +285,7 @@ func TestTensorFileInterruptedWrite(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer f.Close()
-		a := FromValues([]float32{1, 2, 3, 4}, 2, 2)
+		a := FromValues([]int32{1, 2, 3, 4}, 2, 2)
 		w, err := f.BeginTensor(a)
 		if err != nil {
 			t.Fatal(err)
@@ -331,7 +320,7 @@ func TestTensorFileScalarAndMultipleArrays(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer f.Close()
-		arrays := []*Array{FromValue(float32(7)), FromValues([]float32{9, 8, 7, 6}, 2, 2)}
+		arrays := []*Array{FromValue(7), FromValues([]int32{9, 8, 7, 6}, 2, 2)}
 		var extents []TensorExtent
 		for _, a := range arrays {
 			e, err := appendTensorFile(f, context.Background(), a)
@@ -345,7 +334,7 @@ func TestTensorFileScalarAndMultipleArrays(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !slices.Equal(arrays[i].Dims(), b.Dims()) || !slices.Equal(arrays[i].Floats(), b.Floats()) {
+			if !slices.Equal(arrays[i].Dims(), b.Dims()) || !slices.Equal(arrays[i].Ints(), b.Ints()) {
 				t.Fatalf("array %d did not round trip", i)
 			}
 		}

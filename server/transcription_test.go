@@ -26,19 +26,16 @@ import (
 	"github.com/ollama/ollama/mlxrunner/model/audio"
 )
 
-// The mock transcriber needs real clip durations and pauses. One sample per
-// millisecond keeps the long WAVs small and split points exact.
-const speechRate = 1000
-
-func testSpeech(seconds int) []byte {
-	samples := make([]float32, seconds*speechRate)
+// testSpeech returns rate Hz audio of tone bursts separated by short pauses.
+func testSpeech(seconds, rate int) []byte {
+	samples := make([]float32, seconds*rate)
 	for i := range samples {
-		if i%(3*speechRate) < speechRate/2 {
+		if i%(3*rate) < rate/2 {
 			continue
 		}
-		samples[i] = 0.3 * float32(math.Sin(2*math.Pi*100*float64(i)/speechRate))
+		samples[i] = 0.3 * float32(math.Sin(2*math.Pi*440*float64(i)/float64(rate)))
 	}
-	return audio.EncodeWAV(samples, speechRate)
+	return audio.EncodeWAV(samples, rate)
 }
 
 func audioTextRequest(t *testing.T, path string, fields map[string]string, file []byte) *http.Request {
@@ -80,7 +77,7 @@ func serveAudioText(s *Server, req *http.Request) *httptest.ResponseRecorder {
 }
 
 func TestAudioTextValidation(t *testing.T) {
-	clip := testSpeech(1)
+	clip := testSpeech(1, 16000)
 	cases := []struct {
 		name   string
 		path   string
@@ -125,7 +122,7 @@ func TestAudioTextValidation(t *testing.T) {
 
 func TestSplitAudio(t *testing.T) {
 	t.Run("short clip passes through", func(t *testing.T) {
-		clip := testSpeech(10)
+		clip := testSpeech(10, 16000)
 		clips, err := splitAudio(clip, 30*time.Second)
 		if err != nil {
 			t.Fatal(err)
@@ -135,7 +132,7 @@ func TestSplitAudio(t *testing.T) {
 		}
 	})
 	t.Run("long clip splits", func(t *testing.T) {
-		clips, err := splitAudio(testSpeech(70), 30*time.Second)
+		clips, err := splitAudio(testSpeech(70, 16000), 30*time.Second)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -148,7 +145,7 @@ func TestSplitAudio(t *testing.T) {
 				t.Errorf("clip of %v exceeds the limit", c.duration)
 			}
 			samples, rate, err := audio.Decode(c.wav())
-			if err != nil || rate != speechRate || time.Duration(len(samples))*time.Second/speechRate != c.duration {
+			if err != nil || rate != 16000 || time.Duration(len(samples))*time.Second/16000 != c.duration {
 				t.Errorf("clip decodes to %d samples at %d Hz (%v), want %v", len(samples), rate, err, c.duration)
 			}
 			total += c.duration
@@ -278,7 +275,7 @@ func TestTranscriptionSplitsLongAudio(t *testing.T) {
 		return []string{"", " one ", "two", "three\n"}[n]
 	})
 	w := serveAudioText(s, audioTextRequest(t, "/v1/audio/transcriptions",
-		map[string]string{"model": "speech-test", "language": "fr"}, testSpeech(70)))
+		map[string]string{"model": "speech-test", "language": "fr"}, testSpeech(70, 16000)))
 	if w.Code != http.StatusOK {
 		t.Fatalf("status %d: %s", w.Code, w.Body)
 	}
@@ -314,7 +311,7 @@ func TestTranslationTargets(t *testing.T) {
 		s, requests := audioTestServer(t, "gemma4", true, func(int, string) string { return " Buenos días\n" })
 		tt.fields["model"] = "speech-test"
 		tt.fields["response_format"] = "text"
-		w := serveAudioText(s, audioTextRequest(t, "/v1/audio/translations", tt.fields, testSpeech(5)))
+		w := serveAudioText(s, audioTextRequest(t, "/v1/audio/translations", tt.fields, testSpeech(5, 16000)))
 		if w.Code != http.StatusOK || w.Body.String() != "Buenos días" {
 			t.Fatalf("%v: status %d: %q", tt.fields, w.Code, w.Body)
 		}
@@ -329,7 +326,7 @@ func TestTranslationResolvesGemma4Size(t *testing.T) {
 	// large models get the transcribe-then-translate format.
 	s, requests := audioTestServerNamed(t, "speech-12b", "gemma4", true, func(int, string) string { return "Hola\nEnglish: Hello" })
 	w := serveAudioText(s, audioTextRequest(t, "/v1/audio/translations",
-		map[string]string{"model": "speech-12b", "response_format": "text"}, testSpeech(5)))
+		map[string]string{"model": "speech-12b", "response_format": "text"}, testSpeech(5, 16000)))
 	if w.Code != http.StatusOK || w.Body.String() != "Hello" {
 		t.Fatalf("status %d: %q", w.Code, w.Body)
 	}
@@ -343,7 +340,7 @@ func TestTranscriptionVerboseJSON(t *testing.T) {
 		return fmt.Sprintf("part%d", n)
 	})
 	w := serveAudioText(s, audioTextRequest(t, "/v1/audio/transcriptions",
-		map[string]string{"model": "speech-test", "language": "de", "response_format": "verbose_json"}, testSpeech(40)))
+		map[string]string{"model": "speech-test", "language": "de", "response_format": "verbose_json"}, testSpeech(40, 16000)))
 	if w.Code != http.StatusOK {
 		t.Fatalf("status %d: %s", w.Code, w.Body)
 	}
@@ -382,7 +379,7 @@ func TestTranslationVerboseJSONLanguage(t *testing.T) {
 		s, _ := audioTestServer(t, "lfm3-audio", true, func(int, string) string { return "Hola" })
 		tt.fields["model"] = "speech-test"
 		tt.fields["response_format"] = "verbose_json"
-		w := serveAudioText(s, audioTextRequest(t, "/v1/audio/translations", tt.fields, testSpeech(5)))
+		w := serveAudioText(s, audioTextRequest(t, "/v1/audio/translations", tt.fields, testSpeech(5, 16000)))
 		if w.Code != http.StatusOK {
 			t.Fatalf("%v: status %d: %s", tt.fields, w.Code, w.Body)
 		}
@@ -409,7 +406,7 @@ func TestTranscriptionRejectsImplausibleSampleRate(t *testing.T) {
 }
 
 func TestAudioTextUploadTooLarge(t *testing.T) {
-	req := audioTextRequest(t, "/v1/audio/transcriptions", map[string]string{"model": "m"}, testSpeech(1))
+	req := audioTextRequest(t, "/v1/audio/transcriptions", map[string]string{"model": "m"}, testSpeech(1, 16000))
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	c.Request = req
@@ -439,7 +436,7 @@ func TestTranscriptionStreamErrorAfterStart(t *testing.T) {
 		return "part1", nil
 	})
 	w := serveAudioText(s, audioTextRequest(t, "/v1/audio/transcriptions",
-		map[string]string{"model": "speech-test", "stream": "true"}, testSpeech(40)))
+		map[string]string{"model": "speech-test", "stream": "true"}, testSpeech(40, 16000)))
 	body := w.Body.String()
 	if !strings.HasPrefix(body, `data: {"delta":"part1","type":"transcript.text.delta"}`) ||
 		!strings.Contains(body, "runner crashed") || strings.Contains(body, "transcript.text.done") {
@@ -479,7 +476,7 @@ func TestTranscriptionStreams(t *testing.T) {
 		return fmt.Sprintf("part%d", n)
 	})
 	w := serveAudioText(s, audioTextRequest(t, "/v1/audio/transcriptions",
-		map[string]string{"model": "speech-test", "stream": "true"}, testSpeech(40)))
+		map[string]string{"model": "speech-test", "stream": "true"}, testSpeech(40, 16000)))
 	if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "text/event-stream" {
 		t.Fatalf("status %d, content type %q", w.Code, w.Header().Get("Content-Type"))
 	}
@@ -494,7 +491,7 @@ func TestTranscriptionStreams(t *testing.T) {
 func TestTranscriptionRequiresAudioInput(t *testing.T) {
 	s, requests := audioTestServer(t, "lfm3", false, func(int, string) string { return "x" })
 	w := serveAudioText(s, audioTextRequest(t, "/v1/audio/transcriptions",
-		map[string]string{"model": "speech-test"}, testSpeech(1)))
+		map[string]string{"model": "speech-test"}, testSpeech(1, 16000)))
 	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "does not support audio input") {
 		t.Fatalf("status %d: %s", w.Code, w.Body)
 	}
@@ -506,7 +503,7 @@ func TestTranscriptionRequiresAudioInput(t *testing.T) {
 func TestTranscriptionModelNotFound(t *testing.T) {
 	s, _ := audioTestServer(t, "lfm3-audio", true, func(int, string) string { return "x" })
 	w := serveAudioText(s, audioTextRequest(t, "/v1/audio/transcriptions",
-		map[string]string{"model": "missing"}, testSpeech(1)))
+		map[string]string{"model": "missing"}, testSpeech(1, 16000)))
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("status %d: %s", w.Code, w.Body)
 	}

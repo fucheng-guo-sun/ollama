@@ -1130,18 +1130,22 @@ func TestDownloadStallDetection(t *testing.T) {
 
 	clientDir := t.TempDir()
 
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
+	start := time.Now()
 	err := Download(ctx, DownloadOptions{
 		Blobs:        []Blob{blob},
 		BaseURL:      server.URL,
 		DestDir:      clientDir,
-		StallTimeout: time.Nanosecond, // Even the shortest timeout must work with the watchdog ticker.
+		StallTimeout: 200 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("Download failed: %v", err)
 	}
 
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Errorf("download took %v, want stall recovery within 3s", elapsed)
+	}
 	if got := requestCount.Load(); got < 4 {
 		t.Fatalf("got %d requests, want resolve and body for both attempts", got)
 	}

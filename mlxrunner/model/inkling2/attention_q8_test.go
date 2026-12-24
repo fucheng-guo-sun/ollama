@@ -1,6 +1,7 @@
 package inkling2
 
 import (
+	"fmt"
 	"maps"
 	"math"
 	"math/rand/v2"
@@ -20,7 +21,7 @@ func q8TestAttention(rng *rand.Rand, hidden int) (a selfAttention, stacked *mlx.
 	const heads, kvHeads, headDim, relative, distances, taps = 24, 8, 128, 16, 1024, 4
 	const width, kvWidth = heads * headDim, kvHeads * headDim
 	qRows, kvRows = 2*width+heads*relative+heads, kvWidth+kvHeads*taps
-	stacked = patternArray(mlx.DTypeBFloat16, []int{qRows + 2*kvRows, hidden}, 0, 0.001, 37, 211)
+	stacked = draftTestValues(rng, 0.05, qRows+2*kvRows, hidden)
 	rows := func(start, end int) *nn.Linear {
 		return nn.NewLinear(stacked.Slice(mlx.Slice(start, end), mlx.Slice()), nil)
 	}
@@ -29,7 +30,7 @@ func q8TestAttention(rng *rand.Rand, hidden int) (a selfAttention, stacked *mlx.
 		QueryRows:          rows(0, qRows),
 		KeyRows:            rows(qRows, qRows+kvRows),
 		ValueRows:          rows(qRows+kvRows, qRows+2*kvRows),
-		Output:             nn.NewLinear(patternArray(mlx.DTypeBFloat16, []int{hidden, width}, 0, 0.0004, 41, 199), nil),
+		Output:             nn.NewLinear(draftTestValues(rng, 0.02, hidden, width), nil),
 		PositionProjection: draftTestValues(rng, 0.1, relative, distances),
 		QueryScale:         draftTestValues(rng, 1, heads, headDim),
 		RelativeScale:      draftTestValues(rng, 1, heads, relative),
@@ -165,7 +166,7 @@ func TestAttentionResidualQ8Fallback(t *testing.T) {
 				AttentionOutput: shortConv{Weight: draftTestValues(rng, 0.5, 4, hidden)},
 			}
 			cfg := textConfig{NormEps: 1e-6}
-			state := residualStream{partial: draftTestValues(rng, 1, 1, 1, hidden).AsType(mlx.DTypeFloat32)}
+			state := residualStream{partial: draftTestValues(rng, 1, 1, 1, hidden)}
 			b := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, 1, 1), SeqOffsets: []int32{11}, SeqQueryLens: []int32{1}}
 			gatedCaches, fallbackCaches := q8TestCaches(a, hidden), q8TestCaches(a, hidden)
 			defer closeCaches(gatedCaches)
@@ -198,39 +199,44 @@ func layerCaches(caches []cache.Cache) [numVisitCaches]cache.Layer {
 }
 
 // The 8-bit attention weights must keep the whole forward within a small
-// relative drift of the BF16 weights they come from. TestShortMatmulQ8 covers
-// the hidden widths the q8 kernels reject.
+// relative drift of the BF16 weights they come from, both at the
+// short shapes the q8 kernels serve and at a hidden width they reject,
+// where the per-tile quantized matmul takes over.
 func TestAttentionQ8TracksBF16(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		if !mlx.MetalIsAvailable() {
 			t.Skip("requires Metal")
 		}
-		const hidden, tokens = 3072, 3
-		rng := rand.New(rand.NewPCG(71, 73))
-		mlx.Scoped(func() {
-			bf16, stacked, qRows, kvRows := q8TestAttention(rng, hidden)
-			q8 := bf16
-			all := newQ8Linear(stacked)
-			q8.ProjectionQ8 = all
-			shape := shapeOnly(stacked.Dim(0), stacked.Dim(1))
-			q8.Projection = nn.NewLinear(shape, nil)
-			q8.QueryRows = nn.NewLinear(shape.Slice(mlx.Slice(0, qRows), mlx.Slice()), nil)
-			q8.KeyRows = nn.NewLinear(shape.Slice(mlx.Slice(qRows, qRows+kvRows), mlx.Slice()), nil)
-			q8.ValueRows = nn.NewLinear(shape.Slice(mlx.Slice(qRows+kvRows, qRows+2*kvRows), mlx.Slice()), nil)
-			q8.QueryRowsQ8, q8.KeyRowsQ8, q8.ValueRowsQ8 = all.slice(0, qRows), all.slice(qRows, qRows+kvRows), all.slice(qRows+kvRows, qRows+2*kvRows)
-			q8.OutputQ8 = newQ8Linear(bf16.Output.Weight)
-			q8.Output = nn.NewLinear(shapeOnly(q8.Output.Weight.Dim(0), q8.Output.Weight.Dim(1)), nil)
-			wantCaches, gotCaches := q8TestCaches(bf16, hidden), q8TestCaches(bf16, hidden)
-			defer closeCaches(wantCaches)
-			defer closeCaches(gotCaches)
-			b := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, 1, tokens), SeqOffsets: []int32{0}, SeqQueryLens: []int32{tokens}}
-			qp, kp, vp := draftTestValues(rng, 1, 1, tokens, hidden), draftTestValues(rng, 1, 1, tokens, hidden), draftTestValues(rng, 1, 1, tokens, hidden)
-			want := bf16.forward(qp, kp, vp, b, wantCaches[0], wantCaches[1], wantCaches[2], false)
-			got := q8.forward(qp, kp, vp, b, gotCaches[0], gotCaches[1], gotCaches[2], false)
-			if want == nil || got == nil {
-				t.Fatal("a forward declined")
-			}
-			requireDrift(t, "8-bit attention", got, want, 3e-2)
-		})
+		for _, hidden := range []int{256, 192} {
+			rng := rand.New(rand.NewPCG(71, 73))
+			mlx.Scoped(func() {
+				bf16, stacked, qRows, kvRows := q8TestAttention(rng, hidden)
+				q8 := bf16
+				all := newQ8Linear(stacked)
+				q8.ProjectionQ8 = all
+				shape := shapeOnly(stacked.Dim(0), stacked.Dim(1))
+				q8.Projection = nn.NewLinear(shape, nil)
+				q8.QueryRows = nn.NewLinear(shape.Slice(mlx.Slice(0, qRows), mlx.Slice()), nil)
+				q8.KeyRows = nn.NewLinear(shape.Slice(mlx.Slice(qRows, qRows+kvRows), mlx.Slice()), nil)
+				q8.ValueRows = nn.NewLinear(shape.Slice(mlx.Slice(qRows+kvRows, qRows+2*kvRows), mlx.Slice()), nil)
+				q8.QueryRowsQ8, q8.KeyRowsQ8, q8.ValueRowsQ8 = all.slice(0, qRows), all.slice(qRows, qRows+kvRows), all.slice(qRows+kvRows, qRows+2*kvRows)
+				q8.OutputQ8 = newQ8Linear(bf16.Output.Weight)
+				q8.Output = nn.NewLinear(shapeOnly(q8.Output.Weight.Dim(0), q8.Output.Weight.Dim(1)), nil)
+				wantCaches, gotCaches := q8TestCaches(bf16, hidden), q8TestCaches(bf16, hidden)
+				defer closeCaches(wantCaches)
+				defer closeCaches(gotCaches)
+				for _, step := range [][2]int{{0, 8}, {8, 3}, {11, 1}} {
+					offset, tokens := step[0], step[1]
+					b := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, 1, tokens), SeqOffsets: []int32{int32(offset)}, SeqQueryLens: []int32{int32(tokens)}}
+					qp, kp, vp := draftTestValues(rng, 1, 1, tokens, hidden), draftTestValues(rng, 1, 1, tokens, hidden), draftTestValues(rng, 1, 1, tokens, hidden)
+					want := bf16.forward(qp, kp, vp, b, wantCaches[0], wantCaches[1], wantCaches[2], false)
+					got := q8.forward(qp, kp, vp, b, gotCaches[0], gotCaches[1], gotCaches[2], false)
+					if want == nil || got == nil {
+						t.Fatalf("hidden %d tokens %d: a forward declined", hidden, tokens)
+					}
+					requireDrift(t, fmt.Sprintf("hidden %d, %d tokens at %d", hidden, tokens, offset), got, want, 3e-2)
+				}
+			})
+		}
 	})
 }

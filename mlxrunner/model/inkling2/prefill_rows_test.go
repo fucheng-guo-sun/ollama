@@ -17,11 +17,15 @@ func TestRelativePrefillMixedHistories(t *testing.T) {
 		if !mlx.MetalIsAvailable() {
 			t.Skip("requires Metal")
 		}
-		const width = 72
+		const width = 320
 		for _, tc := range []struct{ window, prefix, paddedLive int }{
-			{0, 155, 61},
+			{0, 155, 197},
 			{1024, 155, 0},
-			{1024, 1211, 61},
+			{1024, 155, 1},
+			{1024, 1211, 8},
+			{1024, 155, 9},
+			{1024, 155, 197},
+			{1024, 1211, 197},
 		} {
 			window := tc.window
 			mlx.Scoped(func() {
@@ -100,14 +104,11 @@ func TestGlobalPrefillMatchesStockGraph(t *testing.T) {
 		if !mlx.MetalIsAvailable() {
 			t.Skip("requires Metal")
 		}
-		for _, tc := range []struct{ heads, prefix, queries int }{{miniHeads, 0, 300}, {miniHeads, 2048, 2048}, {smallHeads, 900, 300}} {
+		for _, tc := range []struct{ heads, prefix, queries int }{{miniHeads, 0, 300}, {miniHeads, 900, 300}, {miniHeads, 2048, 2048}, {smallHeads, 0, 300}, {smallHeads, 900, 300}, {smallHeads, 2048, 2048}} {
 			mlx.Scoped(func() {
 				values := func(heads, steps, channels int, factor float32) *mlx.Array {
-					return mlx.ScopedArrays(func() []*mlx.Array {
-						data := mlx.Arange(0, float64(heads*steps*channels), 1, mlx.DTypeFloat32)
-						x := mlx.Sin(mlx.MulScalar(data, factor)).AsType(mlx.DTypeBFloat16)
-						return []*mlx.Array{x.Reshape(1, steps, heads, channels).Transpose(0, 2, 1, 3)}
-					})[0]
+					data := mlx.Arange(0, float64(heads*steps*channels), 1, mlx.DTypeFloat32)
+					return mlx.Sin(mlx.MulScalar(data, factor)).AsType(mlx.DTypeBFloat16).Reshape(1, steps, heads, channels).Transpose(0, 2, 1, 3)
 				}
 				q := values(tc.heads, tc.queries, 128, .017).AsType(mlx.DTypeFloat32)
 				table, sink := values(tc.heads, tc.queries, 1024, -.009), values(tc.heads, tc.queries, 1, .005)
@@ -132,9 +133,7 @@ func TestGlobalPrefillMatchesStockGraph(t *testing.T) {
 				if int(same) != direct.Size() {
 					t.Fatalf("%d heads, prefix %d, %d queries: %d of %d entries differ from the BF16-probability kernel", tc.heads, tc.prefix, tc.queries, direct.Size()-int(same), direct.Size())
 				}
-				want := mlx.ScopedArrays(func() []*mlx.Array {
-					return []*mlx.Array{relativeWindowSDPA(b, q, table, sink, h.K().Dim(2), 0, scale, nn.WithKVHistory(h.AsType(mlx.DTypeFloat32)))}
-				})[0]
+				want := relativeWindowSDPA(b, q, table, sink, h.K().Dim(2), 0, scale, nn.WithKVHistory(h.AsType(mlx.DTypeFloat32)))
 				diff := mlx.Sub(got, want)
 				worst := float64(diff.Abs().Reshape(-1).MaxAxis(0, false).Floats()[0])
 				rel := math.Sqrt(float64(mlx.Sum(mlx.Mul(diff, diff), -1, false).Reshape(-1).SumAxis(0, false).Floats()[0]) /

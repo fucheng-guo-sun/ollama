@@ -39,7 +39,7 @@ func readTags(k, v *mlx.Array) ([]float32, error) {
 func TestOrderedWindowHistory(t *testing.T) {
 	const window = 16
 	for _, step := range []int{3, 256} {
-		for seed := range uint64(2) {
+		for seed := range uint64(6) {
 			mlxtest.RunSubtest(t, fmt.Sprintf("step%d/seed%d", step, seed), func(t *mlxtest.T) {
 				mlx.Scoped(func() {
 					if err := runOrderedSequence(window, step, seed); err != nil {
@@ -51,6 +51,8 @@ func TestOrderedWindowHistory(t *testing.T) {
 	}
 }
 
+// generationTags offsets every rewrite's tags past all positions a sequence
+// writes (80 operations of at most 20 rows), so stale rows never match.
 const generationTags = 4096
 
 func runOrderedSequence(window, step int, seed uint64) error {
@@ -119,7 +121,7 @@ func runOrderedSequence(window, step int, seed uint64) error {
 		return nil
 	}
 
-	for op := range 32 {
+	for op := range 80 {
 		var label string
 		switch r := rng.IntN(12); {
 		case r < 4:
@@ -344,8 +346,7 @@ func TestOrderedWindowAppendsInPlace(t *testing.T) {
 		})
 		windowBytes := 2 * window * H * D * 2
 		measured, compactedSpeculating := 0, 0
-		const writes = 24
-		for i := range writes {
+		for i := range 96 {
 			L, speculate := []int{1, 4, 8, 3}[i%4], i%3 != 0
 			mlx.Scoped(func() {
 				k, v := rows(L)
@@ -396,8 +397,8 @@ func TestOrderedWindowAppendsInPlace(t *testing.T) {
 				}
 			})
 		}
-		if measured < writes*2/3 {
-			t.Fatalf("only %d of %d writes fit the buffer", measured, writes)
+		if measured < 64 {
+			t.Fatalf("only %d of 96 writes fit the buffer", measured)
 		}
 		if compactedSpeculating == 0 {
 			t.Fatal("no speculative write compacted the buffer")

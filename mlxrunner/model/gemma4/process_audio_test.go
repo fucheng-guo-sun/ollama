@@ -63,33 +63,39 @@ func TestMelSpectrogramGolden(t *testing.T) {
 }
 
 func TestProcessAudioTokenCounts(t *testing.T) {
-	t.Parallel()
 	cases := []struct {
 		name    string
 		samples int
-		frames  int
-		tokens  int
+		frames  []int
+		tokens  []int
 	}{
-		{"minimum", 161, 1, 1},
-		{"short", 1000, 6, 2},
-		{"thirty seconds", 480000, 2999, 750},
+		{"minimum", 161, []int{1}, []int{1}},
+		{"short", 1000, []int{6}, []int{2}},
+		{"thirty seconds", 480000, []int{2999}, []int{750}},
+		// Over the limit the clip splits evenly; each chunk must still fit.
+		{"just over the limit", 480001, []int{-1, -1}, []int{-1, -1}},
 	}
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
 			chunks, err := processAudio(wavPCM16(tt.samples))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(chunks) != 1 {
-				t.Fatalf("%d chunks, want 1", len(chunks))
+			if len(chunks) != len(tt.frames) {
+				t.Fatalf("%d chunks, want %d", len(chunks), len(tt.frames))
 			}
-			c := chunks[0]
-			if c.Frames != tt.frames || c.NumTokens != tt.tokens {
-				t.Errorf("frames %d tokens %d, want %d %d", c.Frames, c.NumTokens, tt.frames, tt.tokens)
-			}
-			if len(c.Data) != c.Frames*audioMelBins {
-				t.Errorf("%d mel values for %d frames", len(c.Data), c.Frames)
+			for i, c := range chunks {
+				if tt.frames[i] < 0 {
+					if c.Frames <= 0 || c.Frames > 2999 || c.NumTokens > 750 {
+						t.Errorf("chunk %d: frames %d tokens %d exceed one 30 s chunk", i, c.Frames, c.NumTokens)
+					}
+				} else if c.Frames != tt.frames[i] || c.NumTokens != tt.tokens[i] {
+					t.Errorf("chunk %d: frames %d tokens %d, want %d %d",
+						i, c.Frames, c.NumTokens, tt.frames[i], tt.tokens[i])
+				}
+				if len(c.Data) != c.Frames*audioMelBins {
+					t.Errorf("chunk %d: %d mel values for %d frames", i, len(c.Data), c.Frames)
+				}
 			}
 		})
 	}

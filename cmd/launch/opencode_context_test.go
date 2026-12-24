@@ -307,20 +307,27 @@ func TestOpenCodeReadConfigBoundsDescendantWait(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses a POSIX shell wrapper")
 	}
-	// Exit immediately with a child holding the output pipe open. This starts
-	// WaitDelay without waiting for the five-second command timeout.
+	// Like the npm launcher, the wrapper waits for a child with inherited
+	// output. Use absolute paths so the wait can overlap other tests.
 	path := filepath.Join(t.TempDir(), "opencode")
-	linkScript(t, path, "#!/bin/sh\n/bin/sleep 3 &\n")
-	done := make(chan error, 1)
+	linkScript(t, path, "#!/bin/sh\n/bin/sleep 10 &\nwait\n")
+	type result struct {
+		err     error
+		elapsed time.Duration
+	}
+	done := make(chan result, 1)
 	go func() {
+		started := time.Now()
 		_, err := readOpenCodeConfigAt(path, false)
-		done <- err
+		done <- result{err, time.Since(started)}
 	}()
-	// Both executables use absolute paths, so the real one-second wait can
-	// overlap the remaining tests even as they change PATH.
 	t.Parallel()
-	if err := <-done; !errors.Is(err, exec.ErrWaitDelay) {
-		t.Fatalf("lookup error = %v, want %v", err, exec.ErrWaitDelay)
+	got := <-done
+	if !errors.Is(got.err, context.DeadlineExceeded) {
+		t.Fatalf("lookup error = %v, want deadline exceeded", got.err)
+	}
+	if got.elapsed > 9*time.Second {
+		t.Fatalf("lookup waited for descendant output after cancellation: %v", got.elapsed)
 	}
 }
 
@@ -455,8 +462,17 @@ func TestOpenCodeRunForwardsArgsWithoutPreload(t *testing.T) {
 	}
 	for _, args := range [][]string{
 		{"--help"},
+		{"--version"},
+		{"serve"},
+		{"debug", "config"},
+		{"run", "hello"},
+		{"--model", "ollama/other"},
 		{"run", "-m", "other/model", "hello"},
+		{"--continue"},
 		{"--session", "session-id"},
+		{"--agent", "custom"},
+		{"project"},
+		{"--new-option"},
 	} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			original := append([]string(nil), args...)
@@ -503,6 +519,9 @@ if [ "$1" = "--version" ]; then
   if [ "$OPENCODE_LAUNCH_TEST_VERSION_EXIT" = "timeout" ]; then
     exec /bin/sleep 10
   fi
+  if [ -n "$OPENCODE_LAUNCH_TEST_VERSION_DELAY" ]; then
+    /bin/sleep "$OPENCODE_LAUNCH_TEST_VERSION_DELAY"
+  fi
   printf '%s\n' "$OPENCODE_LAUNCH_TEST_VERSION"
   exit "$OPENCODE_LAUNCH_TEST_VERSION_EXIT"
 fi
@@ -513,35 +532,29 @@ printf '%s\n' "$OPENCODE_CONFIG_CONTENT" "$@" > "$OPENCODE_LAUNCH_TEST_OUTPUT"
 	o := &OpenCode{}
 	content := o.resolveContent("selected", models)
 	for _, tt := range []struct {
-		name, version, versionExit string
-		args                       []string
+		name, version, versionExit, versionDelay string
+		args                                     []string
 	}{
-		{"v1", "1.19.2", "0", []string{"--model", "ollama/selected:latest"}},
-		{"v1 branded", "opencode v1.19.4", "0", []string{"--model", "ollama/selected:latest"}},
-		{"v2", "2.1.4", "0", []string{"--standalone"}},
-		{"v2 prerelease", "opencode v2.1.4-beta.1\n", "0", []string{"--standalone"}},
-		{"unknown version", "unknown", "0", nil},
-		{"future version", "3.0.0", "0", nil},
-		{"failed probe", "opencode v2.1.4", "1", nil},
-		{"probe timeout", "", "timeout", nil},
+		{"v1", "1.18.35", "0", "", []string{"--model", "ollama/selected:latest"}},
+		{"v1 before native controls", "1.19.2", "0", "", []string{"--model", "ollama/selected:latest"}},
+		{"v1 native controls", "1.19.3", "0", "", []string{"--model", "ollama/selected:latest"}},
+		{"v1 branded", "opencode v1.19.4", "0", "", []string{"--model", "ollama/selected:latest"}},
+		{"v2", "2.1.4", "0", "", []string{"--standalone"}},
+		{"v2 branded", "opencode v2.1.4", "0", "", []string{"--standalone"}},
+		{"v2 prerelease", "opencode v2.1.4-beta.1\n", "0", "", []string{"--standalone"}},
+		{"slow v2 probe", "2.1.4", "0", "2", []string{"--standalone"}},
+		{"empty version", "", "0", "", nil},
+		{"unknown version", "unknown", "0", "", nil},
+		{"future version", "3.0.0", "0", "", nil},
+		{"failed v1 probe", "opencode v1.19.4", "1", "", nil},
+		{"failed v2 probe", "opencode v2.1.4", "1", "", nil},
+		{"probe timeout", "", "timeout", "", nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv("OPENCODE_LAUNCH_TEST_VERSION", tt.version)
 			t.Setenv("OPENCODE_LAUNCH_TEST_VERSION_EXIT", tt.versionExit)
-			launcher := o
-			if tt.versionExit == "timeout" {
-				// Supply the timed-out probe result through the existing binary
-				// selection so Run still has to launch with the fallback args.
-				ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-				defer cancel()
-				path := filepath.Join(bin, "opencode")
-				version := openCodeVersionContext(ctx, path)
-				if !errors.Is(ctx.Err(), context.DeadlineExceeded) || version != "" {
-					t.Fatalf("probe returned %q with context error %v, want unknown version after timeout", version, ctx.Err())
-				}
-				launcher = &OpenCode{profileBinary: &openCodeProfileBinary{path: path, version: version}}
-			}
-			if err := launcher.Run("selected", models, nil); err != nil {
+			t.Setenv("OPENCODE_LAUNCH_TEST_VERSION_DELAY", tt.versionDelay)
+			if err := o.Run("selected", models, nil); err != nil {
 				t.Fatal(err)
 			}
 			got, err := os.ReadFile(output)
