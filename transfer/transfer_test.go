@@ -1820,8 +1820,10 @@ func patternedBlob(stride int) (Blob, []byte) {
 	return Blob{Digest: fmt.Sprintf("sha256:%x", sha256.Sum256(data)), Size: int64(len(data))}, data
 }
 
-var resumeBlob = sync.OnceValues(func() (Blob, []byte) { return patternedBlob(13) })
-var chunkedUploadBlob = sync.OnceValues(func() (Blob, []byte) { return patternedBlob(7) })
+var (
+	resumeBlob        = sync.OnceValues(func() (Blob, []byte) { return patternedBlob(13) })
+	chunkedUploadBlob = sync.OnceValues(func() (Blob, []byte) { return patternedBlob(7) })
+)
 
 func TestResumeFromPartialFile(t *testing.T) {
 	t.Parallel()
