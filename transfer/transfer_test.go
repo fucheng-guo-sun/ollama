@@ -1808,14 +1808,20 @@ func BenchmarkUploadThroughput(b *testing.B) {
 
 // ==================== Resume Tests ====================
 
-var resumeBlob = sync.OnceValues(func() (Blob, []byte) {
+// The tests write separate files but can share the original full-size
+// payloads and their digests. Each byte pattern repeats every 256 bytes.
+func patternedBlob(stride int) (Blob, []byte) {
 	var pattern [256]byte
 	for i := range pattern {
-		pattern[i] = byte(i * 13)
+		pattern[i] = byte(i * stride)
 	}
-	data := bytes.Repeat(pattern[:], (resumeThreshold+1024)/len(pattern))
+	const size = resumeThreshold + 1024
+	data := bytes.Repeat(pattern[:], (size+len(pattern)-1)/len(pattern))[:size]
 	return Blob{Digest: fmt.Sprintf("sha256:%x", sha256.Sum256(data)), Size: int64(len(data))}, data
-})
+}
+
+var resumeBlob = sync.OnceValues(func() (Blob, []byte) { return patternedBlob(13) })
+var chunkedUploadBlob = sync.OnceValues(func() (Blob, []byte) { return patternedBlob(7) })
 
 func TestResumeFromPartialFile(t *testing.T) {
 	t.Parallel()
@@ -1898,10 +1904,20 @@ func TestResumeFromPartialFile(t *testing.T) {
 	}
 }
 
-// Use fake time for the watchdog and retry backoff, keeping the production
-// stall timeout and the full retry budget.
+// Use fake time for the watchdog and retry backoff so both settings can
+// exercise the full retry budget.
 func TestDownloadStallGivesUp(t *testing.T) {
 	t.Parallel()
+	t.Run("short timeout", func(t *testing.T) {
+		testDownloadStallGivesUp(t, 20*time.Millisecond, 90*time.Second)
+	})
+	t.Run("default timeout", func(t *testing.T) {
+		testDownloadStallGivesUp(t, 0, 2*time.Minute)
+	})
+}
+
+func testDownloadStallGivesUp(t *testing.T, stallTimeout, limit time.Duration) {
+	t.Helper()
 	blob, data := createTestBlob(t, t.TempDir(), 4096)
 
 	synctest.Test(t, func(t *testing.T) {
@@ -1924,13 +1940,14 @@ func TestDownloadStallGivesUp(t *testing.T) {
 			}, nil
 		})}
 
-		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		ctx, cancel := context.WithTimeout(t.Context(), limit)
 		defer cancel()
 		err := Download(ctx, DownloadOptions{
-			Blobs:   []Blob{blob},
-			BaseURL: "https://registry.example.com",
-			Client:  client,
-			DestDir: t.TempDir(),
+			Blobs:        []Blob{blob},
+			BaseURL:      "https://registry.example.com",
+			Client:       client,
+			DestDir:      t.TempDir(),
+			StallTimeout: stallTimeout,
 		})
 		if !errors.Is(err, errMaxRetriesExceeded) || !errors.Is(err, errStalled) {
 			t.Fatalf("Download() = %v, want retry limit exceeded after stalls", err)
@@ -2378,14 +2395,8 @@ func TestComputeParts(t *testing.T) {
 
 func TestChunkedUploadBasic(t *testing.T) {
 	t.Parallel()
-	const blobSize = 64<<10 + 1024
-	data := make([]byte, blobSize)
-	for i := range data {
-		data[i] = byte((i * 7) % 256)
-	}
-	h := sha256.Sum256(data)
-	digest := fmt.Sprintf("sha256:%x", h)
-	blob := Blob{Digest: digest, Size: int64(blobSize)}
+	blob, data := chunkedUploadBlob()
+	blobSize, digest := len(data), blob.Digest
 
 	clientDir := t.TempDir()
 	path := filepath.Join(clientDir, digestToPath(digest))
@@ -2444,21 +2455,15 @@ func TestChunkedUploadBasic(t *testing.T) {
 // use PATCH so the server has the chance to redirect.
 func TestChunkedUploadCDNRedirect(t *testing.T) {
 	t.Parallel()
-	const blobSize = 64<<10 + 1024
-	data := make([]byte, blobSize)
-	for i := range data {
-		data[i] = byte((i * 7) % 256)
-	}
-	h := sha256.Sum256(data)
-	digest := fmt.Sprintf("sha256:%x", h)
-	blob := Blob{Digest: digest, Size: int64(blobSize)}
+	blob, data := chunkedUploadBlob()
+	blobSize, digest := len(data), blob.Digest
 
 	clientDir := t.TempDir()
 	path := filepath.Join(clientDir, digestToPath(digest))
 	os.MkdirAll(filepath.Dir(path), 0o755)
 	os.WriteFile(path, data, 0o644)
 
-	cdnParts := make(map[string][]byte)
+	cdnParts := make(map[string]int64)
 	var cdnMu sync.Mutex
 	var cdnGotAuth atomic.Bool
 
@@ -2466,9 +2471,13 @@ func TestChunkedUploadCDNRedirect(t *testing.T) {
 		if r.Header.Get("Authorization") != "" {
 			cdnGotAuth.Store(true)
 		}
-		cdnData, _ := io.ReadAll(r.Body)
+		n, err := io.Copy(io.Discard, r.Body)
+		if err != nil {
+			t.Errorf("read CDN part: %v", err)
+			return
+		}
 		cdnMu.Lock()
-		cdnParts[r.URL.Path] = cdnData
+		cdnParts[r.URL.Path] = n
 		cdnMu.Unlock()
 		w.WriteHeader(http.StatusCreated)
 	}))
@@ -2509,13 +2518,13 @@ func TestChunkedUploadCDNRedirect(t *testing.T) {
 	}
 
 	cdnMu.Lock()
-	totalCDNBytes := 0
-	for _, d := range cdnParts {
-		totalCDNBytes += len(d)
+	var totalCDNBytes int64
+	for _, n := range cdnParts {
+		totalCDNBytes += n
 	}
 	cdnMu.Unlock()
 
-	if totalCDNBytes != blobSize {
+	if totalCDNBytes != int64(blobSize) {
 		t.Errorf("CDN received %d bytes, want %d", totalCDNBytes, blobSize)
 	}
 
@@ -2526,14 +2535,8 @@ func TestChunkedUploadCDNRedirect(t *testing.T) {
 
 func TestChunkedUploadPartRetry(t *testing.T) {
 	t.Parallel()
-	const blobSize = 64<<10 + 1024
-	data := make([]byte, blobSize)
-	for i := range data {
-		data[i] = byte(i % 256)
-	}
-	h := sha256.Sum256(data)
-	digest := fmt.Sprintf("sha256:%x", h)
-	blob := Blob{Digest: digest, Size: int64(blobSize)}
+	blob, data := patternedBlob(1)
+	blobSize, digest := len(data), blob.Digest
 
 	clientDir := t.TempDir()
 	path := filepath.Join(clientDir, digestToPath(digest))

@@ -510,6 +510,7 @@ func TestModelRecommendationsGetSWRSkipsWhenRefreshAlreadyInFlight(t *testing.T)
 
 		close(release)
 		synctest.Wait()
+		waitForCacheIdle(t, cache)
 	})
 }
 
@@ -539,6 +540,7 @@ func TestModelRecommendationsGetSWRThrottlesRefreshAfterCompletion(t *testing.T)
 		time.Sleep(2 * modelRecommendationsReadRefreshCooldown)
 		close(release)
 		synctest.Wait()
+		waitForCacheIdle(t, cache)
 
 		cache.GetSWR(t.Context())
 		synctest.Wait()
@@ -566,6 +568,10 @@ func TestModelRecommendationsGetSWRRetriesAfterReadRefreshCooldown(t *testing.T)
 
 		cache.GetSWR(t.Context())
 		synctest.Wait()
+		waitForCacheIdle(t, cache)
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("initial refresh calls = %d, want 1", got)
+		}
 
 		if !slices.Equal(cache.Get(), old) {
 			t.Fatalf("cache should remain unchanged after failed refresh, got %#v", cache.Get())
@@ -580,6 +586,7 @@ func TestModelRecommendationsGetSWRRetriesAfterReadRefreshCooldown(t *testing.T)
 		time.Sleep(modelRecommendationsReadRefreshCooldown)
 		cache.GetSWR(t.Context())
 		synctest.Wait()
+		waitForCacheIdle(t, cache)
 		if got := calls.Load(); got != 2 {
 			t.Fatalf("refresh calls after cooldown = %d, want 2", got)
 		}

@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -81,6 +80,7 @@ func TestLoadedContextLength(t *testing.T) {
 }
 
 func TestLoadedContextLengthBoundsMetadataWait(t *testing.T) {
+	t.Setenv("OLLAMA_HOST", "http://ollama.test")
 	synctest.Test(t, func(t *testing.T) {
 		transport := contextTestTransport(func(r *http.Request) (*http.Response, error) {
 			switch r.URL.Path {
@@ -97,9 +97,11 @@ func TestLoadedContextLengthBoundsMetadataWait(t *testing.T) {
 				return nil, nil
 			}
 		})
-		client := api.NewClient(&url.URL{Scheme: "http", Host: "ollama.test"}, &http.Client{Transport: transport})
+		client := http.DefaultClient
+		http.DefaultClient = &http.Client{Transport: transport}
+		defer func() { http.DefaultClient = client }()
 		started := time.Now()
-		length, err := loadModelContextLength(t.Context(), client, contextModelRef{name: "local"})
+		length, err := loadedContextLength("local")
 		if length != 0 || err != nil {
 			t.Fatalf("stalled metadata must allow fallback after successful load: %d, %v", length, err)
 		}
