@@ -1017,12 +1017,13 @@ func TestCloudPassthroughStreamsPromptly(t *testing.T) {
 
 	// The upstream holds its second chunk until the client has the first, so
 	// the first can only arrive if the proxy streams.
-	release := make(chan struct{})
+	release := make(chan struct{}, 1)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/x-ndjson")
 		flusher, ok := w.(http.Flusher)
 		if !ok {
-			t.Fatal("upstream writer is not a flusher")
+			t.Error("upstream writer is not a flusher")
+			return
 		}
 
 		_, _ = w.Write([]byte(`{"response":"first"}` + "\n"))
@@ -1050,9 +1051,13 @@ func TestCloudPassthroughStreamsPromptly(t *testing.T) {
 	}
 	local := httptest.NewServer(router)
 	defer local.Close()
+	defer close(release) // Unblock the upstream before closing the servers on failure.
 
+	// A buffering proxy can block Do before it even returns the headers.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	reqBody := `{"model":"kimi-k2.5:cloud","messages":[{"role":"user","content":"hi"}],"stream":true}`
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, local.URL+"/api/chat", bytes.NewBufferString(reqBody))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, local.URL+"/api/chat", bytes.NewBufferString(reqBody))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1070,27 +1075,11 @@ func TestCloudPassthroughStreamsPromptly(t *testing.T) {
 	}
 
 	reader := bufio.NewReader(resp.Body)
-
-	type line struct {
-		text string
-		err  error
+	firstLine, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("failed reading first streamed line: %v", err)
 	}
-	first := make(chan line, 1)
-	go func() {
-		text, err := reader.ReadString('\n')
-		first <- line{text, err}
-	}()
-	var firstLine string
-	select {
-	case l := <-first:
-		if l.err != nil {
-			t.Fatalf("failed reading first streamed line: %v", l.err)
-		}
-		firstLine = l.text
-	case <-time.After(5 * time.Second):
-		t.Fatal("first streamed line never arrived, likely not flushing")
-	}
-	close(release)
+	release <- struct{}{}
 	if !strings.Contains(firstLine, `"first"`) {
 		t.Fatalf("expected first line to contain first chunk, got %q", firstLine)
 	}

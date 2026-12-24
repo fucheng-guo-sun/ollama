@@ -364,7 +364,7 @@ func (d *downloader) copy(ctx context.Context, cancel context.CancelCauseFunc, d
 	defer close(done)
 
 	go func() {
-		tick := time.NewTicker(min(time.Second, d.stallTimeout/2))
+		tick := time.NewTicker(time.Second)
 		defer tick.Stop()
 		for {
 			select {

@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ollama/ollama/manifest"
@@ -1136,7 +1137,7 @@ func TestDownloadStallDetection(t *testing.T) {
 		Blobs:        []Blob{blob},
 		BaseURL:      server.URL,
 		DestDir:      clientDir,
-		StallTimeout: 50 * time.Millisecond,
+		StallTimeout: time.Nanosecond, // Even the shortest timeout must work with the watchdog ticker.
 	})
 	if err != nil {
 		t.Fatalf("Download failed: %v", err)
@@ -1894,60 +1895,50 @@ func TestResumeFromPartialFile(t *testing.T) {
 	}
 }
 
-// A connection that always stalls must eventually fail the download. Stall
-// retries are budgeted rather than unlimited, so the loop cannot spin forever.
+type stalledBody struct{ ctx context.Context }
+
+func (b stalledBody) Read([]byte) (int, error) {
+	<-b.ctx.Done()
+	return 0, context.Cause(b.ctx)
+}
+
+// Use fake time for the watchdog and retry backoff, keeping the production
+// stall timeout and the full retry budget.
 func TestDownloadStallGivesUp(t *testing.T) {
 	t.Parallel()
-	const blobSize = 4096
-	blob, data := createTestBlob(t, t.TempDir(), blobSize)
+	blob, data := createTestBlob(t, t.TempDir(), 4096)
 
-	release := make(chan struct{})
+	synctest.Test(t, func(t *testing.T) {
+		var gets int
+		client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			// Each attempt resolves the URL, then fetches the body. Stall only the latter.
+			gets++
+			var body io.Reader = bytes.NewReader(data)
+			if gets%2 == 0 {
+				body = stalledBody{r.Context()}
+			}
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				ContentLength: blob.Size,
+				Body:          io.NopCloser(body),
+			}, nil
+		})}
 
-	// Each attempt issues two GETs: resolve, then the body. Answer the resolve
-	// normally and stall only the body, so the stall lands in copy.
-	var gets atomic.Int64
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Length", strconv.Itoa(blobSize))
-		if r.Method == http.MethodHead {
-			return
-		}
-		if gets.Add(1)%2 == 1 {
-			w.Write(data)
-			return
-		}
-		// Headers only: the body never arrives, so the transfer stalls.
-		w.WriteHeader(http.StatusOK)
-		w.(http.Flusher).Flush()
-		<-release
-	}))
-	defer server.Close()
-	// Released before Close so the parked handlers cannot block shutdown.
-	defer close(release)
-
-	done := make(chan error, 1)
-	go func() {
-		done <- Download(context.Background(), DownloadOptions{
-			Blobs:        []Blob{blob},
-			BaseURL:      server.URL,
-			DestDir:      t.TempDir(),
-			StallTimeout: 20 * time.Millisecond,
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		err := Download(ctx, DownloadOptions{
+			Blobs:   []Blob{blob},
+			BaseURL: "https://registry.example.com",
+			Client:  client,
+			DestDir: t.TempDir(),
 		})
-	}()
-
-	select {
-	case err := <-done:
-		if err == nil {
-			t.Fatal("Download() = nil, want an error after repeated stalls")
+		if !errors.Is(err, errMaxRetriesExceeded) || !errors.Is(err, errStalled) {
+			t.Fatalf("Download() = %v, want retry limit exceeded after stalls", err)
 		}
-		if !errors.Is(err, errMaxRetriesExceeded) {
-			t.Fatalf("Download() = %v, want %v", err, errMaxRetriesExceeded)
+		if gets <= 2 {
+			t.Fatal("Download did not retry the stalled request")
 		}
-	// maxTransientRetries + maxRetries stalled attempts plus backoff finish well
-	// under a second. The budget is loose because only the unbounded-retry case
-	// has to fail, and that case never finishes at all.
-	case <-time.After(90 * time.Second):
-		t.Fatal("Download retried forever after repeated stalls")
-	}
+	})
 }
 
 func TestResumeCorruptPartialFile(t *testing.T) {

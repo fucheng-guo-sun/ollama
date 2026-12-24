@@ -45,8 +45,12 @@ func TestShortMatmul(t *testing.T) {
 		}
 		got := product.AsType(mlx.DTypeFloat32).Floats()
 		want := x.AsType(mlx.DTypeFloat32).Matmul(w.AsType(mlx.DTypeFloat32).Transpose(1, 0)).Floats()
+		if len(got) != len(want) {
+			t.Fatalf("got %d values, want %d", len(got), len(want))
+		}
 		for i := range want {
-			if math.Abs(float64(got[i]-want[i])) > 1e-2*math.Abs(float64(want[i]))+1e-4 {
+			tolerance := 1e-2*math.Abs(float64(want[i])) + 1e-4
+			if diff := math.Abs(float64(got[i] - want[i])); !(diff <= tolerance) {
 				t.Fatalf("row %d column %d = %g, want %g", i/columns, i%columns, got[i], want[i])
 			}
 		}
