@@ -566,6 +566,8 @@ jobs:
       - name: go test -race
         shell: bash
         env:
+          # Skip the one-second exit delay per test binary on PRs. Keep it for scheduled and main runs.
+          GORACE: ${{ github.event_name == 'pull_request' && 'atexit_sleep_ms=0' || '' }}
           OLLAMA_TEST_REQUIRE_MLX: ${{ startsWith(matrix.os, 'macos') && '1' || '0' }}
         run: |
           read -r -a packages <<< "${GO_TEST_PACKAGES:-./...}"
