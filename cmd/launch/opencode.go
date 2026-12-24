@@ -120,7 +120,7 @@ func (o *OpenCode) Run(model string, models []LaunchModel, args []string) error 
 
 // An unknown version retains the legacy config and adds no version-specific flags.
 func openCodeVersion(path string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), openCodeCommandTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	return openCodeVersionContext(ctx, path)
 }
@@ -143,15 +143,13 @@ func openCodeVersionContext(ctx context.Context, path string) string {
 
 func openCodeProbe(ctx context.Context, path string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, path, args...)
-	cmd.WaitDelay = openCodeWaitDelay
+	cmd.WaitDelay = time.Second
 	return cmd.Output()
 }
 
 var (
 	openCodeLoadedContextLength = loadedContextLength
 	openCodeReadConfig          = readOpenCodeConfig
-	openCodeCommandTimeout      = 5 * time.Second
-	openCodeWaitDelay           = time.Second
 )
 
 // Let OpenCode resolve its configuration layers, including JSONC and project settings.
@@ -164,14 +162,14 @@ func readOpenCodeConfig() ([]byte, error) {
 }
 
 func readOpenCodeConfigAt(path string, standalone bool) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), openCodeCommandTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	args := []string{"debug", "config"}
 	if standalone {
 		args = append(args, "--standalone")
 	}
 	cmd := exec.CommandContext(ctx, path, args...)
-	cmd.WaitDelay = openCodeWaitDelay
+	cmd.WaitDelay = time.Second
 	if standalone {
 		// Reading config sources needs a server, but it does not need session storage.
 		cmd.Env = append(os.Environ(), "OPENCODE_DB=:memory:")

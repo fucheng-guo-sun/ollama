@@ -40,6 +40,7 @@ jobs:
       chat_changed: ${{ steps.scope.outputs.chat_changed }}
       changed: ${{ steps.changes.outputs.changed }}
       go_mod_changed: ${{ steps.changes.outputs.go_mod_changed }}
+      ui_types_changed: ${{ steps.changes.outputs.ui_types_changed }}
       enginehash: ${{ steps.changes.outputs.enginehash }}
     steps:
       - uses: actions/checkout@v4
@@ -74,6 +75,8 @@ jobs:
             LLAMA_CPP_VERSION MLX_VERSION MLX_C_VERSION mlx/CMakeLists.txt mlx/compat \
             mlxrunner/xgrammar/native .github
           check_changes go_mod_changed go.mod
+          check_changes ui_types_changed app/ui/app/codegen/gotypes.gen.ts app/ui/ui.go \
+            app/ui/responses app/store types/model go.mod go.sum
           echo "enginehash=$(cat LLAMA_CPP_VERSION)-$(cat MLX_VERSION)-$(cat MLX_C_VERSION)" >> "$GITHUB_OUTPUT"
 
   patches:
@@ -432,9 +435,6 @@ jobs:
       CGO_ENABLED: '1'
     steps:
       - uses: actions/checkout@v4
-        with:
-          # The UI check needs the merge commit's first parent (the PR base).
-          fetch-depth: ${{ runner.os == 'macOS' && 2 || 1 }}
       - uses: actions/setup-go@v5
         with:
           go-version-file: 'go.mod'
@@ -461,28 +461,12 @@ jobs:
             mlx/generated.h \
             mlx/generated.c \
             mlx/include/mlx/c
-      - name: Check for new differences in generated UI types
-        if: ${{ startsWith(matrix.os, 'macos') }}
+      - name: Verify UI generated types are current
+        if: runner.os == 'macOS' && needs.changes.outputs.ui_types_changed == 'True'
         run: |
-          generate_ui_types() {
-            go install github.com/tkrajina/typescriptify-golang-structs/tscriptify
-            go generate -run tscriptify ./app/ui
-          }
-
-          types=app/ui/app/codegen/gotypes.gen.ts
-          git ls-files --error-unmatch "$types"
-          generate_ui_types
-          if ! git diff --quiet -- "$types"; then
-            # Accept an existing mismatch only if both the checked-in file
-            # and the generator output are unchanged from the base.
-            git diff --exit-code HEAD^ HEAD -- "$types"
-            base="$RUNNER_TEMP/ui-base"
-            git worktree add --detach "$base" HEAD^
-            (cd "$base" && generate_ui_types)
-            diff -u "$base/$types" "$types"
-            git restore -- "$types"
-            echo "::warning file=$types::Generated UI types are already out of date on the base commit."
-          fi
+          go install github.com/tkrajina/typescriptify-golang-structs/tscriptify
+          go generate -run tscriptify ./app/ui
+          git diff --exit-code -- app/ui/app/codegen/gotypes.gen.ts
 
       - name: Cache MLX Darwin release payload
         if: ${{ startsWith(matrix.os, 'macos') }}

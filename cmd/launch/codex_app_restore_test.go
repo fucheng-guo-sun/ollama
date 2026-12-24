@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
@@ -325,14 +326,21 @@ func TestCodexAppCLIRestoreBoundsQuitRequest(t *testing.T) {
 				func() error { return nil },
 				func() error { t.Error("reopened after interrupted quit request"); return nil },
 			)
-			codexAppQuitApp = defaultCodexAppQuitApp
-			slowQuit, cancel, timeout := codexAppBlockingCommand(t, mode)
-			codexAppExitTimeout = timeout
-			// This child only simulates a quit request waiting for an app dialog.
-			// PATH contains no real osascript, so no desktop app can be contacted.
-			stubCodexAppProcessCommands(t, map[string]string{"osascript": slowQuit})
-			DefaultSpinner = func(string) *Spinner { return NewSpinner(func() {}, cancel) }
-			err := app.Restore()
+			var err error
+			if mode == "timeout" {
+				codexAppQuitApp = func(ctx context.Context) error {
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				err = codexAppRestoreAtDeadline(t, app.Restore)
+			} else {
+				// PATH contains no real osascript, so no desktop app can be contacted.
+				slowQuit, cancel := codexAppBlockingCommand(t)
+				stubCodexAppProcessCommands(t, map[string]string{"osascript": slowQuit})
+				codexAppQuitApp = defaultCodexAppQuitApp
+				DefaultSpinner = func(string) *Spinner { return NewSpinner(func() {}, cancel) }
+				err = app.Restore()
+			}
 			if mode == "cancel" && !errors.Is(err, ErrCancelled) ||
 				mode == "timeout" && (err == nil || !strings.Contains(err.Error(), "Timed out waiting for ChatGPT")) {
 				t.Fatalf("restore error = %v for %s", err, mode)
@@ -579,7 +587,22 @@ func TestCodexAppLateLegacyStartRequiresConsent(t *testing.T) {
 	}
 }
 
-func codexAppBlockingCommand(t *testing.T, mode string) (string, chan struct{}, time.Duration) {
+// Let the real restore deadline expire in virtual time. The cancellation cases
+// use actual subprocesses, which cannot advance synctest's clock.
+func codexAppRestoreAtDeadline(t *testing.T, restore func() error) error {
+	t.Helper()
+	var err error
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		err = restore()
+		if elapsed := time.Since(start); elapsed != codexAppExitTimeout {
+			t.Errorf("restore took %v, want %v", elapsed, codexAppExitTimeout)
+		}
+	})
+	return err
+}
+
+func codexAppBlockingCommand(t *testing.T) (string, chan struct{}) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("process fixtures require a POSIX shell")
@@ -597,11 +620,6 @@ func codexAppBlockingCommand(t *testing.T, mode string) (string, chan struct{}, 
 exec "$OLLAMA_TEST_CODEX_COMMAND_EXE" -test.run='^TestCodexAppBlockedCommandHelper$'
 `
 	t.Cleanup(func() {
-		if mode == "timeout" {
-			if _, err := os.Stat(started); err != nil {
-				t.Errorf("timeout did not reach the blocked command: %v", err)
-			}
-		}
 		switch _, err := os.Stat(finished); {
 		case err == nil:
 			t.Error("blocked command ran to completion instead of being interrupted")
@@ -621,13 +639,7 @@ exec "$OLLAMA_TEST_CODEX_COMMAND_EXE" -test.run='^TestCodexAppBlockedCommandHelp
 		t.Error("blocked command did not start within 10s")
 	}()
 	t.Cleanup(func() { <-cue })
-	if mode == "timeout" {
-		old := codexAppExitParent
-		codexAppExitParent = func() context.Context { return codexAppCueDeadline(cue) }
-		t.Cleanup(func() { codexAppExitParent = old })
-		return script, nil, time.Hour
-	}
-	return script, cue, -1
+	return script, cue
 }
 
 // codexAppCueDeadline is a context whose deadline passes once it closes.
@@ -672,7 +684,7 @@ func TestCodexAppExitWaitBoundsProcessProbes(t *testing.T) {
 				withCodexAppProcessHooks(t, func() bool { return true },
 					func() error { return nil }, func() error { t.Error("unexpected open"); return nil })
 				codexAppIsRunning = defaultCodexAppIsRunning
-				slowProbe, cancel, timeout := codexAppBlockingCommand(t, mode)
+				slowProbe, started := codexAppBlockingCommand(t)
 				commands := map[string]string{"pgrep": "exit 1\n", "ps": "exit 0\n", "osascript": "exit 0\n"}
 				switch probe {
 				case "pgrep", "ps":
@@ -706,10 +718,14 @@ func TestCodexAppExitWaitBoundsProcessProbes(t *testing.T) {
 				}
 				stubCodexAppProcessCommands(t, commands)
 				before := codexAppRestoreFixtureFiles(t, configPath)
+				var ctx context.Context = codexAppCueDeadline(started)
+				if mode == "cancel" {
+					var stop context.CancelFunc
+					ctx, stop = codexAppExitContext(-1, started)
+					defer stop()
+				}
 				var err error
 				if probe == "legacy ps" {
-					ctx, stop := codexAppExitContext(timeout, cancel)
-					defer stop()
 					err = defaultCodexAppStopOllamaProfile(ctx)
 					if err != nil {
 						if contextErr := codexAppExitContextError(ctx); contextErr != nil {
@@ -717,8 +733,6 @@ func TestCodexAppExitWaitBoundsProcessProbes(t *testing.T) {
 						}
 					}
 				} else {
-					ctx, stop := codexAppExitContext(timeout, cancel)
-					defer stop()
 					err = codexAppStopForRestart(ctx)
 				}
 				if mode == "cancel" && !errors.Is(err, ErrCancelled) ||
@@ -744,6 +758,13 @@ func TestCodexAppRestoreProbePhasesRespectExitContext(t *testing.T) {
 				withCodexAppProcessHooks(t, func() bool { return true },
 					func() error { t.Error("quit after an interrupted status check"); return nil },
 					func() error { t.Error("open after an interrupted status check"); return nil })
+				var cancel <-chan struct{}
+				var slowOnce string
+				if mode == "cancel" {
+					var slowProbe string
+					slowProbe, cancel = codexAppBlockingCommand(t)
+					slowOnce = "if [ -e \"$OLLAMA_TEST_CODEX_COMMAND_STARTED\" ]; then exit 1; fi\n" + slowProbe
+				}
 				checks := 0
 				codexAppIsRunning = func(ctx context.Context) bool {
 					checks++
@@ -754,6 +775,10 @@ func TestCodexAppRestoreProbePhasesRespectExitContext(t *testing.T) {
 						checks == 1 && phase != "initial regular" {
 						return false
 					}
+					if mode == "timeout" {
+						<-ctx.Done()
+						return false
+					}
 					return defaultCodexAppIsRunning(ctx)
 				}
 				oldRunning, oldStop := codexAppProfileIsRunning, codexAppStopProfile
@@ -761,17 +786,22 @@ func TestCodexAppRestoreProbePhasesRespectExitContext(t *testing.T) {
 				codexAppProfileIsRunning = func(context.Context) (bool, error) { return phase == "after legacy" && !legacyStopped, nil }
 				codexAppStopProfile = func(context.Context) error { legacyStopped = true; return nil }
 				t.Cleanup(func() { codexAppProfileIsRunning, codexAppStopProfile = oldRunning, oldStop })
-				slowProbe, cancel, timeout := codexAppBlockingCommand(t, mode)
-				slowOnce := "if [ -e \"$OLLAMA_TEST_CODEX_COMMAND_STARTED\" ]; then exit 1; fi\n" + slowProbe
 				commands := map[string]string{"pgrep": slowOnce, "ps": "exit 0\n", "powershell.exe": slowOnce}
 				if strings.HasPrefix(phase, "windows") {
 					withCodexAppPlatform(t, "windows")
 					codexAppStartID = func(context.Context) string { return "" }
 					codexAppRunPath = func(context.Context) string { return "" }
+					probe := defaultCodexAppStartAppID
+					if phase == "windows path target" {
+						probe = defaultCodexAppRunningAppPath
+					}
+					if mode == "timeout" {
+						probe = func(ctx context.Context) string { <-ctx.Done(); return "" }
+					}
 					if phase == "windows start target" {
-						codexAppStartID = defaultCodexAppStartAppID
+						codexAppStartID = probe
 					} else {
-						codexAppRunPath = defaultCodexAppRunningAppPath
+						codexAppRunPath = probe
 					}
 				}
 				if phase == "initial legacy" || phase == "legacy singleton" {
@@ -783,6 +813,12 @@ func TestCodexAppRestoreProbePhasesRespectExitContext(t *testing.T) {
 					oldExecutable, oldCommand := codexAppProfileExecutable, codexAppProcessCommand
 					codexAppProfileExecutable = func() (string, error) { return "/fixture/ChatGPT", nil }
 					codexAppProcessCommand = defaultCodexAppProcessCommand
+					if mode == "timeout" {
+						codexAppProcessCommand = func(ctx context.Context, _ int) (string, error) {
+							<-ctx.Done()
+							return "", ctx.Err()
+						}
+					}
 					codexAppProfileIsRunning = defaultCodexAppOllamaProfileIsRunning
 					t.Cleanup(func() { codexAppProfileExecutable, codexAppProcessCommand = oldExecutable, oldCommand })
 					commands["ps"] = slowOnce
@@ -807,7 +843,12 @@ func TestCodexAppRestoreProbePhasesRespectExitContext(t *testing.T) {
 				}
 				stubCodexAppProcessCommands(t, commands)
 				before := codexAppRestoreFixtureFiles(t, configPath)
-				err := app.restore(true, cancel, timeout)
+				var err error
+				if mode == "timeout" {
+					err = codexAppRestoreAtDeadline(t, func() error { return app.restore(true, nil, codexAppExitTimeout) })
+				} else {
+					err = app.restore(true, cancel, -1)
+				}
 				if mode == "cancel" && !errors.Is(err, ErrCancelled) ||
 					mode == "timeout" && (err == nil || !strings.Contains(err.Error(), "Timed out waiting for ChatGPT")) {
 					t.Errorf("%s ignored %s: %v", phase, mode, err)

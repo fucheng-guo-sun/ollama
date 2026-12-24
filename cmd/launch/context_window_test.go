@@ -3,10 +3,13 @@ package launch
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ollama/ollama/api"
@@ -78,28 +81,30 @@ func TestLoadedContextLength(t *testing.T) {
 }
 
 func TestLoadedContextLengthBoundsMetadataWait(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/generate" {
-			fmt.Fprintln(w, `{"done":true,"done_reason":"load"}`)
-			return
+	synctest.Test(t, func(t *testing.T) {
+		transport := contextTestTransport(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/api/generate":
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{"done":true,"done_reason":"load"}`)),
+				}, nil
+			case "/api/ps":
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			default:
+				t.Fatalf("unexpected request: %s", r.URL)
+				return nil, nil
+			}
+		})
+		client := api.NewClient(&url.URL{Scheme: "http", Host: "ollama.test"}, &http.Client{Transport: transport})
+		started := time.Now()
+		length, err := loadModelContextLength(t.Context(), client, contextModelRef{name: "local"})
+		if length != 0 || err != nil {
+			t.Fatalf("stalled metadata must allow fallback after successful load: %d, %v", length, err)
 		}
-		select {
-		case <-r.Context().Done():
-		case <-time.After(10 * time.Second):
-			t.Error("optional metadata request was not cancelled promptly")
+		if elapsed := time.Since(started); elapsed != 5*time.Second {
+			t.Fatalf("metadata lookup took %v, want 5s", elapsed)
 		}
-	}))
-	defer srv.Close()
-	t.Setenv("OLLAMA_HOST", srv.URL)
-	old := loadedContextLookupTimeout
-	loadedContextLookupTimeout = 50 * time.Millisecond
-	t.Cleanup(func() { loadedContextLookupTimeout = old })
-	started := time.Now()
-	length, err := loadedContextLength("local")
-	if length != 0 || err != nil {
-		t.Fatalf("stalled metadata must allow fallback after successful load: %d, %v", length, err)
-	}
-	if elapsed := time.Since(started); elapsed > 10*time.Second {
-		t.Fatalf("optional metadata held up launch for %v", elapsed)
-	}
+	})
 }

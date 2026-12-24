@@ -307,21 +307,20 @@ func TestOpenCodeReadConfigBoundsDescendantWait(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses a POSIX shell wrapper")
 	}
-	dir := t.TempDir()
-	setTestHome(t, dir)
-	// Like the npm launcher, the wrapper starts a child with inherited output.
-	linkScript(t, filepath.Join(dir, "opencode"), "#!/bin/sh\nsleep 10 &\nwait\n")
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	oldTimeout, oldDelay := openCodeCommandTimeout, openCodeWaitDelay
-	openCodeCommandTimeout, openCodeWaitDelay = 200*time.Millisecond, 100*time.Millisecond
-	t.Cleanup(func() { openCodeCommandTimeout, openCodeWaitDelay = oldTimeout, oldDelay })
-	started := time.Now()
-	_, err := readOpenCodeConfig()
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("lookup error = %v, want deadline exceeded", err)
-	}
-	if elapsed := time.Since(started); elapsed > 9*time.Second {
-		t.Fatalf("lookup waited for descendant output after cancellation: %v", elapsed)
+	// Exit immediately with a child holding the output pipe open. This starts
+	// WaitDelay without waiting for the five-second command timeout.
+	path := filepath.Join(t.TempDir(), "opencode")
+	linkScript(t, path, "#!/bin/sh\n/bin/sleep 3 &\n")
+	done := make(chan error, 1)
+	go func() {
+		_, err := readOpenCodeConfigAt(path, false)
+		done <- err
+	}()
+	// Both executables use absolute paths, so the real one-second wait can
+	// overlap the remaining tests even as they change PATH.
+	t.Parallel()
+	if err := <-done; !errors.Is(err, exec.ErrWaitDelay) {
+		t.Fatalf("lookup error = %v, want %v", err, exec.ErrWaitDelay)
 	}
 }
 
@@ -529,12 +528,20 @@ printf '%s\n' "$OPENCODE_CONFIG_CONTENT" "$@" > "$OPENCODE_LAUNCH_TEST_OUTPUT"
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv("OPENCODE_LAUNCH_TEST_VERSION", tt.version)
 			t.Setenv("OPENCODE_LAUNCH_TEST_VERSION_EXIT", tt.versionExit)
+			launcher := o
 			if tt.versionExit == "timeout" {
-				old := openCodeCommandTimeout
-				openCodeCommandTimeout = 100 * time.Millisecond
-				t.Cleanup(func() { openCodeCommandTimeout = old })
+				// Supply the timed-out probe result through the existing binary
+				// selection so Run still has to launch with the fallback args.
+				ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+				defer cancel()
+				path := filepath.Join(bin, "opencode")
+				version := openCodeVersionContext(ctx, path)
+				if !errors.Is(ctx.Err(), context.DeadlineExceeded) || version != "" {
+					t.Fatalf("probe returned %q with context error %v, want unknown version after timeout", version, ctx.Err())
+				}
+				launcher = &OpenCode{profileBinary: &openCodeProfileBinary{path: path, version: version}}
 			}
-			if err := o.Run("selected", models, nil); err != nil {
+			if err := launcher.Run("selected", models, nil); err != nil {
 				t.Fatal(err)
 			}
 			got, err := os.ReadFile(output)

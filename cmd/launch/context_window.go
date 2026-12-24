@@ -34,8 +34,6 @@ func loadedContextWindow(ctx context.Context, client *api.Client, model contextM
 	return processContextWindow(model, resp)
 }
 
-var loadedContextLookupTimeout = 5 * time.Second
-
 // loadModelContextLength schedules the model with its default options and reads
 // the context from the loaded runner. An empty prompt only loads the model.
 func loadModelContextLength(ctx context.Context, client *api.Client, model contextModelRef) (int, error) {
@@ -43,7 +41,7 @@ func loadModelContextLength(ctx context.Context, client *api.Client, model conte
 		return 0, err
 	}
 
-	lookupCtx, cancel := context.WithTimeout(ctx, loadedContextLookupTimeout)
+	lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	return loadedContextWindow(lookupCtx, client, model), nil
 }
